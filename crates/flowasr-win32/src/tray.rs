@@ -1,10 +1,61 @@
 use flowasr_core::domain::CapsuleState;
 
-/// Reserved System Tray context menu item IDs (shared with downstream Settings/Auto-Start ticket #8).
+/// Reserved System Tray context menu item IDs.
 pub const ID_MENU_STATUS: usize = 1000;
 pub const ID_MENU_SETTINGS: usize = 1001;
 pub const ID_MENU_AUTOSTART: usize = 1002;
 pub const ID_MENU_QUIT: usize = 1003;
+
+/// Window class name of the hidden System Tray owner window (used to detect/activate an existing
+/// FlowASR instance on second-instance launch).
+pub const TRAY_WINDOW_CLASS: &str = "FlowASRTrayWindowClass";
+/// Registered window message name sent by a second launch to open the existing instance's Settings.
+pub const SHOW_SETTINGS_MESSAGE_NAME: &str = "FlowASRShowSettingsMessage";
+
+/// Platform-independent representation of a System Tray context menu entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayMenuItem {
+    Action {
+        id: usize,
+        label: String,
+        enabled: bool,
+        checked: bool,
+    },
+    Separator,
+}
+
+/// Builds the canonical System Tray context menu items, keeping the Auto-Start checkmark
+/// synchronized with the current Windows `Run` registry state.
+pub fn tray_menu_items(status_label: &str, auto_start_checked: bool) -> Vec<TrayMenuItem> {
+    vec![
+        TrayMenuItem::Action {
+            id: ID_MENU_STATUS,
+            label: status_label.to_string(),
+            enabled: false,
+            checked: false,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: ID_MENU_SETTINGS,
+            label: "Settings...".to_string(),
+            enabled: true,
+            checked: false,
+        },
+        TrayMenuItem::Action {
+            id: ID_MENU_AUTOSTART,
+            label: "Auto-Start on Login".to_string(),
+            enabled: true,
+            checked: auto_start_checked,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: ID_MENU_QUIT,
+            label: "Quit FlowASR".to_string(),
+            enabled: true,
+            checked: false,
+        },
+    ]
+}
 
 /// Formats the System Tray tooltip text for a given `CapsuleState`.
 pub fn tray_tooltip_for_capsule(state: &CapsuleState) -> String {
@@ -18,48 +69,123 @@ pub fn tray_tooltip_for_capsule(state: &CapsuleState) -> String {
 
 #[cfg(windows)]
 pub mod win32_tray {
-    use super::{tray_tooltip_for_capsule, ID_MENU_QUIT, ID_MENU_STATUS};
-    use flowasr_core::domain::{CapsuleState, HostEvent};
+    use super::{
+        tray_menu_items, tray_tooltip_for_capsule, TrayMenuItem, ID_MENU_AUTOSTART, ID_MENU_QUIT,
+        ID_MENU_SETTINGS, SHOW_SETTINGS_MESSAGE_NAME, TRAY_WINDOW_CLASS,
+    };
+    use crate::capsule::win32_capsule::StatusCapsule;
+    use crate::settings_window::win32_settings::SettingsWindow;
+    use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
     use flowasr_core::traits::HostError;
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{
-        GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+        WPARAM,
     };
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateBitmap, DeleteObject, HBITMAP,
-    };
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
-        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-        WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW,
+        TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
+        IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+        WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const TRAY_ICON_UID: u32 = 1;
+    const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\FlowASR_SingleInstance_Mutex";
+
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
-    const WM_TRAY_UPDATE_TOOLTIP: u32 = WM_APP + 2;
+    const WM_TRAY_UPDATE_CAPSULE: u32 = WM_APP + 2;
     const WM_TRAY_NOTIFY: u32 = WM_APP + 3;
     const WM_TRAY_SHUTDOWN: u32 = WM_APP + 4;
+    const WM_TRAY_OPEN_SETTINGS: u32 = WM_APP + 5;
+    const WM_TRAY_SYNC_AUTOSTART: u32 = WM_APP + 6;
+    const WM_TRAY_SYNC_HOTKEY: u32 = WM_APP + 7;
+
+    /// Guard ensuring only one `FlowASR.exe` tray instance runs per user session.
+    /// Launching a second instance (for example, clicking a pinned taskbar icon) forwards
+    /// a `ShowSettings` message to the running instance instead of creating a duplicate tray icon.
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    pub enum InstanceAcquisition {
+        Primary(SingleInstanceGuard),
+        AlreadyRunning,
+    }
+
+    impl SingleInstanceGuard {
+        pub fn acquire() -> Result<InstanceAcquisition, HostError> {
+            let name = to_wide_null(SINGLE_INSTANCE_MUTEX_NAME);
+            unsafe {
+                let handle = CreateMutexW(null_mut(), 0, name.as_ptr());
+                if handle.is_null() {
+                    let err = GetLastError();
+                    return Err(HostError::System(format!(
+                        "CreateMutexW for single instance failed with Win32 error {err}"
+                    )));
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(handle);
+                    return Ok(InstanceAcquisition::AlreadyRunning);
+                }
+                Ok(InstanceAcquisition::Primary(Self { handle }))
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = null_mut();
+            }
+        }
+    }
+
+    /// Signals an already-running FlowASR instance to open and focus its Settings window.
+    pub fn notify_existing_instance_to_open_settings() -> bool {
+        let class_name = to_wide_null(TRAY_WINDOW_CLASS);
+        let msg_name = to_wide_null(SHOW_SETTINGS_MESSAGE_NAME);
+        unsafe {
+            let hwnd = FindWindowW(class_name.as_ptr(), null_mut());
+            if hwnd.is_null() {
+                return false;
+            }
+            let msg = RegisterWindowMessageW(msg_name.as_ptr());
+            if msg == 0 {
+                return false;
+            }
+            PostMessageW(hwnd, msg, 0, 0) != 0
+        }
+    }
 
     struct TraySharedData {
         tooltip: String,
+        capsule_state: CapsuleState,
+        current_hotkey: TriggerHotkey,
+        auto_start_checked: bool,
         pending_notification: Option<(String, String)>,
     }
 
-    /// Thread-safe handle allowing `Win32DesktopHost` to update tray state or request shutdown.
+    /// Thread-safe handle allowing `Win32DesktopHost` to drive the System Tray, Settings window,
+    /// and bottom status capsule cleanly on the Win32 UI thread.
     #[derive(Clone)]
     pub struct TrayMessenger {
         hwnd_raw: usize,
@@ -72,29 +198,55 @@ pub mod win32_tray {
             let text = tray_tooltip_for_capsule(state);
             if let Ok(mut guard) = self.shared.lock() {
                 guard.tooltip = text;
+                guard.capsule_state = state.clone();
             }
-            if !self.destroyed.load(Ordering::Acquire) {
-                unsafe {
-                    PostMessageW(self.hwnd_raw as HWND, WM_TRAY_UPDATE_TOOLTIP, 0, 0);
-                }
+            self.post(WM_TRAY_UPDATE_CAPSULE);
+        }
+
+        pub fn open_settings(&self, hotkey: &TriggerHotkey, auto_start: bool) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.current_hotkey = hotkey.clone();
+                guard.auto_start_checked = auto_start;
             }
+            self.post(WM_TRAY_OPEN_SETTINGS);
+        }
+
+        pub fn sync_auto_start(&self, enabled: bool) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.auto_start_checked = enabled;
+            }
+            self.post(WM_TRAY_SYNC_AUTOSTART);
+        }
+
+        pub fn sync_hotkey(&self, hotkey: &TriggerHotkey) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.current_hotkey = hotkey.clone();
+            }
+            self.post(WM_TRAY_SYNC_HOTKEY);
+        }
+
+        pub fn is_auto_start_checked(&self) -> bool {
+            self.shared
+                .lock()
+                .map(|g| g.auto_start_checked)
+                .unwrap_or(false)
         }
 
         pub fn notify(&self, title: &str, body: &str) {
             if let Ok(mut guard) = self.shared.lock() {
                 guard.pending_notification = Some((title.to_string(), body.to_string()));
             }
-            if !self.destroyed.load(Ordering::Acquire) {
-                unsafe {
-                    PostMessageW(self.hwnd_raw as HWND, WM_TRAY_NOTIFY, 0, 0);
-                }
-            }
+            self.post(WM_TRAY_NOTIFY);
         }
 
         pub fn request_shutdown(&self) {
+            self.post(WM_TRAY_SHUTDOWN);
+        }
+
+        fn post(&self, msg: u32) {
             if !self.destroyed.load(Ordering::Acquire) {
                 unsafe {
-                    PostMessageW(self.hwnd_raw as HWND, WM_TRAY_SHUTDOWN, 0, 0);
+                    PostMessageW(self.hwnd_raw as HWND, msg, 0, 0);
                 }
             }
         }
@@ -107,30 +259,46 @@ pub mod win32_tray {
         icon: HICON,
         owns_icon: bool,
         taskbar_created_msg: u32,
+        show_settings_msg: u32,
         icon_added: bool,
+        capsule: Option<StatusCapsule>,
+        settings: SettingsWindow,
     }
 
     /// Native Win32 resident System Tray owner window (`WS_POPUP | WS_EX_TOOLWINDOW`, hidden,
-    /// zero taskbar button while idle). Must be created and pumped on the same thread.
+    /// zero taskbar button while idle). Owns the Settings window (created lazily) and the bottom
+    /// status capsule on the UI thread.
     pub struct SystemTray {
         hwnd: HWND,
     }
 
     impl SystemTray {
-        pub fn create(event_tx: Sender<HostEvent>) -> Result<(Self, TrayMessenger), HostError> {
-            let class_name = to_wide_null("FlowASRTrayWindowClass");
+        pub fn create(
+            event_tx: Sender<HostEvent>,
+            initial_hotkey: TriggerHotkey,
+            initial_auto_start: bool,
+            capture_target: Arc<AtomicUsize>,
+        ) -> Result<(Self, TrayMessenger), HostError> {
+            let class_name = to_wide_null(TRAY_WINDOW_CLASS);
             let window_title = to_wide_null("FlowASR");
             let taskbar_msg_name = to_wide_null("TaskbarCreated");
+            let show_settings_msg_name = to_wide_null(SHOW_SETTINGS_MESSAGE_NAME);
 
             let shared = Arc::new(Mutex::new(TraySharedData {
                 tooltip: tray_tooltip_for_capsule(&CapsuleState::Hidden),
+                capsule_state: CapsuleState::Hidden,
+                current_hotkey: initial_hotkey,
+                auto_start_checked: initial_auto_start,
                 pending_notification: None,
             }));
             let destroyed = Arc::new(AtomicBool::new(false));
+            let capsule = StatusCapsule::create()?;
+            let settings = SettingsWindow::new(event_tx.clone(), capture_target);
 
             unsafe {
                 let hinstance = GetModuleHandleW(null_mut());
                 let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+                let show_settings_msg = RegisterWindowMessageW(show_settings_msg_name.as_ptr());
 
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(tray_wnd_proc),
@@ -153,7 +321,10 @@ pub mod win32_tray {
                     icon,
                     owns_icon,
                     taskbar_created_msg,
+                    show_settings_msg,
                     icon_added: false,
+                    capsule: Some(capsule),
+                    settings,
                 });
                 let state_ptr = Box::into_raw(state);
 
@@ -235,25 +406,75 @@ pub mod win32_tray {
             add_tray_icon(hwnd, state);
             return 0;
         }
+        if state.show_settings_msg != 0 && msg == state.show_settings_msg {
+            let _ = state.event_tx.send(HostEvent::TrayOpenSettingsRequested);
+            return 0;
+        }
 
         match msg {
             WM_TRAY_CALLBACK => {
                 let mouse_msg = (lparam & 0xFFFF) as u32;
-                if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+                if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                    let _ = state.event_tx.send(HostEvent::TrayOpenSettingsRequested);
+                } else if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
                     show_context_menu(hwnd, state);
                 }
                 0
             }
             WM_COMMAND => {
                 let cmd_id = wparam & 0xFFFF;
-                if cmd_id == ID_MENU_QUIT {
-                    let _ = state.event_tx.send(HostEvent::TrayQuitRequested);
-                    DestroyWindow(hwnd);
+                match cmd_id {
+                    ID_MENU_SETTINGS => {
+                        let _ = state.event_tx.send(HostEvent::TrayOpenSettingsRequested);
+                    }
+                    ID_MENU_AUTOSTART => {
+                        let _ = state
+                            .event_tx
+                            .send(HostEvent::TrayToggleAutoStartRequested);
+                    }
+                    ID_MENU_QUIT => {
+                        let _ = state.event_tx.send(HostEvent::TrayQuitRequested);
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {}
                 }
                 0
             }
-            WM_TRAY_UPDATE_TOOLTIP => {
+            WM_TRAY_UPDATE_CAPSULE => {
                 update_tray_tooltip(hwnd, state);
+                let next_capsule = state
+                    .shared
+                    .lock()
+                    .ok()
+                    .map(|g| g.capsule_state.clone())
+                    .unwrap_or(CapsuleState::Hidden);
+                if let Some(capsule) = state.capsule.as_mut() {
+                    capsule.update(next_capsule);
+                }
+                0
+            }
+            WM_TRAY_OPEN_SETTINGS => {
+                let (hotkey, auto_start) = state
+                    .shared
+                    .lock()
+                    .map(|g| (g.current_hotkey.clone(), g.auto_start_checked))
+                    .unwrap_or_else(|_| (TriggerHotkey::default(), false));
+                let _ = state.settings.open(&hotkey, auto_start);
+                0
+            }
+            WM_TRAY_SYNC_AUTOSTART => {
+                let enabled = state
+                    .shared
+                    .lock()
+                    .map(|g| g.auto_start_checked)
+                    .unwrap_or(false);
+                state.settings.sync_auto_start(enabled);
+                0
+            }
+            WM_TRAY_SYNC_HOTKEY => {
+                if let Ok(guard) = state.shared.lock() {
+                    state.settings.sync_hotkey(&guard.current_hotkey);
+                }
                 0
             }
             WM_TRAY_NOTIFY => {
@@ -267,6 +488,8 @@ pub mod win32_tray {
             WM_DESTROY => {
                 state.destroyed.store(true, Ordering::Release);
                 let _ = state.event_tx.send(HostEvent::TrayQuitRequested);
+                state.settings.close();
+                state.capsule = None;
                 remove_tray_icon(hwnd, state);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let boxed = Box::from_raw(state_ptr);
@@ -361,17 +584,38 @@ pub mod win32_tray {
             return;
         }
 
-        let status_label = state
+        let (status_label, auto_start_checked) = state
             .shared
             .lock()
-            .map(|g| g.tooltip.clone())
-            .unwrap_or_else(|_| "FlowASR".to_string());
-        let status_wide = to_wide_null(&status_label);
-        let quit_wide = to_wide_null("Quit FlowASR");
+            .map(|g| (g.tooltip.clone(), g.auto_start_checked))
+            .unwrap_or_else(|_| ("FlowASR".to_string(), false));
 
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_MENU_STATUS, status_wide.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-        AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, quit_wide.as_ptr());
+        for item in tray_menu_items(&status_label, auto_start_checked) {
+            match item {
+                TrayMenuItem::Separator => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+                }
+                TrayMenuItem::Action {
+                    id,
+                    label,
+                    enabled,
+                    checked,
+                } => {
+                    let wide = to_wide_null(&label);
+                    let mut flags = MF_STRING;
+                    if !enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    if checked {
+                        flags |= MF_CHECKED;
+                    } else if id == ID_MENU_AUTOSTART {
+                        flags |= MF_UNCHECKED;
+                    }
+                    AppendMenuW(menu, flags, id, wide.as_ptr());
+                }
+            }
+        }
+        SetMenuDefaultItem(menu, ID_MENU_SETTINGS as u32, 0);
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -390,7 +634,7 @@ pub mod win32_tray {
     }
 
     /// Generates a crisp 16x16 programmatic FlowASR tray icon (zero external `.ico` file needed).
-    unsafe fn create_programmatic_tray_icon() -> Option<HICON> {
+    pub(crate) unsafe fn create_programmatic_tray_icon() -> Option<HICON> {
         const SIZE: i32 = 16;
         let mut color_pixels = vec![0u32; (SIZE * SIZE) as usize];
         let mut mask_bits = vec![0u8; ((SIZE * SIZE) / 8) as usize];
@@ -459,7 +703,11 @@ pub mod win32_tray {
 
     fn write_wide_fixed<const N: usize>(text: &str, dest: &mut [u16; N]) {
         dest.fill(0);
-        for (slot, unit) in dest.iter_mut().take(N.saturating_sub(1)).zip(text.encode_utf16()) {
+        for (slot, unit) in dest
+            .iter_mut()
+            .take(N.saturating_sub(1))
+            .zip(text.encode_utf16())
+        {
             *slot = unit;
         }
     }

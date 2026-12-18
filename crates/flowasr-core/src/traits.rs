@@ -130,6 +130,10 @@ pub trait DesktopHost: Send + Sync {
     /// Updates the visual state of the bottom status capsule.
     fn update_capsule(&self, state: CapsuleState);
 
+    /// Lazily opens (or focuses) the Settings window populated with the active Trigger Hotkey
+    /// and current Auto-Start state.
+    fn show_settings_window(&self, _hotkey: &TriggerHotkey, _auto_start: bool) {}
+
     /// Shows a non-intrusive System Tray notification.
     fn notify_tray(&self, title: &str, body: &str);
 }
