@@ -1,0 +1,466 @@
+use flowasr_core::domain::CapsuleState;
+
+/// Reserved System Tray context menu item IDs (shared with downstream Settings/Auto-Start ticket #8).
+pub const ID_MENU_STATUS: usize = 1000;
+pub const ID_MENU_SETTINGS: usize = 1001;
+pub const ID_MENU_AUTOSTART: usize = 1002;
+pub const ID_MENU_QUIT: usize = 1003;
+
+/// Formats the System Tray tooltip text for a given `CapsuleState`.
+pub fn tray_tooltip_for_capsule(state: &CapsuleState) -> String {
+    match state {
+        CapsuleState::Hidden => "FlowASR — Idle".to_string(),
+        CapsuleState::Listening { .. } => "FlowASR — Listening".to_string(),
+        CapsuleState::Revising => "FlowASR — Revising".to_string(),
+        CapsuleState::Error { message } => format!("FlowASR — Error: {message}"),
+    }
+}
+
+#[cfg(windows)]
+pub mod win32_tray {
+    use super::{tray_tooltip_for_capsule, ID_MENU_QUIT, ID_MENU_STATUS};
+    use flowasr_core::domain::{CapsuleState, HostEvent};
+    use flowasr_core::traits::HostError;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, DeleteObject, HBITMAP,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
+        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+        WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    const TRAY_ICON_UID: u32 = 1;
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_UPDATE_TOOLTIP: u32 = WM_APP + 2;
+    const WM_TRAY_NOTIFY: u32 = WM_APP + 3;
+    const WM_TRAY_SHUTDOWN: u32 = WM_APP + 4;
+
+    struct TraySharedData {
+        tooltip: String,
+        pending_notification: Option<(String, String)>,
+    }
+
+    /// Thread-safe handle allowing `Win32DesktopHost` to update tray state or request shutdown.
+    #[derive(Clone)]
+    pub struct TrayMessenger {
+        hwnd_raw: usize,
+        destroyed: Arc<AtomicBool>,
+        shared: Arc<Mutex<TraySharedData>>,
+    }
+
+    impl TrayMessenger {
+        pub fn update_capsule(&self, state: &CapsuleState) {
+            let text = tray_tooltip_for_capsule(state);
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.tooltip = text;
+            }
+            if !self.destroyed.load(Ordering::Acquire) {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_TRAY_UPDATE_TOOLTIP, 0, 0);
+                }
+            }
+        }
+
+        pub fn notify(&self, title: &str, body: &str) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.pending_notification = Some((title.to_string(), body.to_string()));
+            }
+            if !self.destroyed.load(Ordering::Acquire) {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_TRAY_NOTIFY, 0, 0);
+                }
+            }
+        }
+
+        pub fn request_shutdown(&self) {
+            if !self.destroyed.load(Ordering::Acquire) {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_TRAY_SHUTDOWN, 0, 0);
+                }
+            }
+        }
+    }
+
+    struct WindowUserState {
+        event_tx: Sender<HostEvent>,
+        destroyed: Arc<AtomicBool>,
+        shared: Arc<Mutex<TraySharedData>>,
+        icon: HICON,
+        owns_icon: bool,
+        taskbar_created_msg: u32,
+        icon_added: bool,
+    }
+
+    /// Native Win32 resident System Tray owner window (`WS_POPUP | WS_EX_TOOLWINDOW`, hidden,
+    /// zero taskbar button while idle). Must be created and pumped on the same thread.
+    pub struct SystemTray {
+        hwnd: HWND,
+    }
+
+    impl SystemTray {
+        pub fn create(event_tx: Sender<HostEvent>) -> Result<(Self, TrayMessenger), HostError> {
+            let class_name = to_wide_null("FlowASRTrayWindowClass");
+            let window_title = to_wide_null("FlowASR");
+            let taskbar_msg_name = to_wide_null("TaskbarCreated");
+
+            let shared = Arc::new(Mutex::new(TraySharedData {
+                tooltip: tray_tooltip_for_capsule(&CapsuleState::Hidden),
+                pending_notification: None,
+            }));
+            let destroyed = Arc::new(AtomicBool::new(false));
+
+            unsafe {
+                let hinstance = GetModuleHandleW(null_mut());
+                let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(tray_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: class_name.as_ptr(),
+                    ..std::mem::zeroed()
+                };
+                // RegisterClassW may return 0 with ERROR_CLASS_ALREADY_EXISTS on repeated init;
+                // CreateWindowExW below validates actual success.
+                RegisterClassW(&wc);
+
+                let (icon, owns_icon) = create_programmatic_tray_icon()
+                    .map(|h| (h, true))
+                    .unwrap_or_else(|| (LoadIconW(null_mut(), IDI_APPLICATION), false));
+
+                let state = Box::new(WindowUserState {
+                    event_tx,
+                    destroyed: Arc::clone(&destroyed),
+                    shared: Arc::clone(&shared),
+                    icon,
+                    owns_icon,
+                    taskbar_created_msg,
+                    icon_added: false,
+                });
+                let state_ptr = Box::into_raw(state);
+
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    class_name.as_ptr(),
+                    window_title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    hinstance,
+                    state_ptr as *const c_void,
+                );
+
+                if hwnd.is_null() {
+                    let err = GetLastError();
+                    // Reclaim boxed state if WM_CREATE never took ownership.
+                    let state_box = Box::from_raw(state_ptr);
+                    if state_box.owns_icon && !state_box.icon.is_null() {
+                        DestroyIcon(state_box.icon);
+                    }
+                    return Err(HostError::System(format!(
+                        "CreateWindowExW for System Tray failed with Win32 error {err}"
+                    )));
+                }
+
+                let messenger = TrayMessenger {
+                    hwnd_raw: hwnd as usize,
+                    destroyed,
+                    shared,
+                };
+                Ok((Self { hwnd }, messenger))
+            }
+        }
+
+        /// Runs the Win32 UI message loop until `Quit` or shutdown destroys the tray window.
+        pub fn run_message_loop(self) {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        pub fn hwnd(&self) -> HWND {
+            self.hwnd
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_CREATE {
+            let cs = &*(lparam as *const CREATESTRUCTW);
+            let state_ptr = cs.lpCreateParams as *mut WindowUserState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            if let Some(state) = state_ptr.as_mut() {
+                add_tray_icon(hwnd, state);
+            }
+            return 0;
+        }
+
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowUserState;
+        if state_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = &mut *state_ptr;
+
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            add_tray_icon(hwnd, state);
+            return 0;
+        }
+
+        match msg {
+            WM_TRAY_CALLBACK => {
+                let mouse_msg = (lparam & 0xFFFF) as u32;
+                if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+                    show_context_menu(hwnd, state);
+                }
+                0
+            }
+            WM_COMMAND => {
+                let cmd_id = wparam & 0xFFFF;
+                if cmd_id == ID_MENU_QUIT {
+                    let _ = state.event_tx.send(HostEvent::TrayQuitRequested);
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_TRAY_UPDATE_TOOLTIP => {
+                update_tray_tooltip(hwnd, state);
+                0
+            }
+            WM_TRAY_NOTIFY => {
+                show_tray_notification(hwnd, state);
+                0
+            }
+            WM_TRAY_SHUTDOWN => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                state.destroyed.store(true, Ordering::Release);
+                let _ = state.event_tx.send(HostEvent::TrayQuitRequested);
+                remove_tray_icon(hwnd, state);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let boxed = Box::from_raw(state_ptr);
+                if boxed.owns_icon && !boxed.icon.is_null() {
+                    DestroyIcon(boxed.icon);
+                }
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND, state: &mut WindowUserState) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: state.icon,
+            ..std::mem::zeroed()
+        };
+        if let Ok(guard) = state.shared.lock() {
+            write_wide_fixed(&guard.tooltip, &mut nid.szTip);
+        }
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            state.icon_added = true;
+        }
+    }
+
+    unsafe fn update_tray_tooltip(hwnd: HWND, state: &WindowUserState) {
+        if !state.icon_added {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_TIP,
+            ..std::mem::zeroed()
+        };
+        if let Ok(guard) = state.shared.lock() {
+            write_wide_fixed(&guard.tooltip, &mut nid.szTip);
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn show_tray_notification(hwnd: HWND, state: &WindowUserState) {
+        if !state.icon_added {
+            return;
+        }
+        let notification = state
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_notification.take());
+        let Some((title, body)) = notification else {
+            return;
+        };
+
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..std::mem::zeroed()
+        };
+        write_wide_fixed(&title, &mut nid.szInfoTitle);
+        write_wide_fixed(&body, &mut nid.szInfo);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn remove_tray_icon(hwnd: HWND, state: &mut WindowUserState) {
+        if !state.icon_added {
+            return;
+        }
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            ..std::mem::zeroed()
+        };
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        state.icon_added = false;
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND, state: &WindowUserState) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+
+        let status_label = state
+            .shared
+            .lock()
+            .map(|g| g.tooltip.clone())
+            .unwrap_or_else(|_| "FlowASR".to_string());
+        let status_wide = to_wide_null(&status_label);
+        let quit_wide = to_wide_null("Quit FlowASR");
+
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_MENU_STATUS, status_wide.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+        AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, quit_wide.as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null_mut(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+
+    /// Generates a crisp 16x16 programmatic FlowASR tray icon (zero external `.ico` file needed).
+    unsafe fn create_programmatic_tray_icon() -> Option<HICON> {
+        const SIZE: i32 = 16;
+        let mut color_pixels = vec![0u32; (SIZE * SIZE) as usize];
+        let mut mask_bits = vec![0u8; ((SIZE * SIZE) / 8) as usize];
+
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let dx = (x as f32) - 7.5;
+                let dy = (y as f32) - 7.5;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let idx = (y * SIZE + x) as usize;
+                if dist <= 6.8 {
+                    // Teal/cyan disc with bright white inner mic dot (BGRA 32-bit).
+                    let is_inner = dx.abs() <= 1.8 && (-3.2..=2.2).contains(&dy);
+                    color_pixels[idx] = if is_inner {
+                        0xFFFF_FFFF
+                    } else {
+                        0xFF0E_A5A4
+                    };
+                } else {
+                    color_pixels[idx] = 0x0000_0000;
+                    let byte_idx = (y * 2 + (x / 8)) as usize;
+                    let bit = 7 - (x % 8);
+                    mask_bits[byte_idx] |= 1 << bit;
+                }
+            }
+        }
+
+        let hbm_color: HBITMAP = CreateBitmap(
+            SIZE,
+            SIZE,
+            1,
+            32,
+            color_pixels.as_ptr() as *const c_void,
+        );
+        if hbm_color.is_null() {
+            return None;
+        }
+        let hbm_mask: HBITMAP =
+            CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr() as *const c_void);
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return None;
+        }
+
+        let icon_info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&icon_info);
+        DeleteObject(hbm_color);
+        DeleteObject(hbm_mask);
+
+        if hicon.is_null() {
+            None
+        } else {
+            Some(hicon)
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn write_wide_fixed<const N: usize>(text: &str, dest: &mut [u16; N]) {
+        dest.fill(0);
+        for (slot, unit) in dest.iter_mut().take(N.saturating_sub(1)).zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+}

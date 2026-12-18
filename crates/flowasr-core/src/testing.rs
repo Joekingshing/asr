@@ -1,0 +1,515 @@
+use crate::domain::{
+    CapsuleState, HookDecision, HostEvent, InjectedBuffer, KeyboardHookPolicy, PersonalVocabulary,
+    RevisionOutput, Segment, StreamingUpdate, TriggerHotkey, FLOWASR_INJECT_MAGIC,
+};
+use crate::session::HostEventSource;
+use crate::traits::{
+    AudioFrameEvent, AudioStreamHandle, DesktopHost, GpuLifecycle, HostError, InferenceBackend,
+    InferenceError, RevisionEngine, SecondPassAsr, StreamingAsr, StreamingAsrFactory,
+};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Record of a single paced keystroke batch injected into the simulated target input box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimulatedKeystroke {
+    UnicodeChar {
+        ch: char,
+        utf16_units: usize,
+        pace: Duration,
+        extra_info: usize,
+    },
+    ShiftEnter {
+        pace: Duration,
+        extra_info: usize,
+    },
+    Backspace {
+        pace: Duration,
+        extra_info: usize,
+    },
+}
+
+/// Deterministic simulated Windows target input box (modeling Windows Terminal / ConPTY / Win32 Edit).
+#[derive(Debug, Default, Clone)]
+pub struct SimulatedInputBox {
+    buffer: InjectedBuffer,
+    keystrokes: Vec<SimulatedKeystroke>,
+    raw_enter_count: usize,
+    shift_enter_count: usize,
+    backspace_count: usize,
+}
+
+impl SimulatedInputBox {
+    pub fn text(&self) -> &str {
+        self.buffer.as_str()
+    }
+
+    pub fn keystrokes(&self) -> &[SimulatedKeystroke] {
+        &self.keystrokes
+    }
+
+    pub fn raw_enter_count(&self) -> usize {
+        self.raw_enter_count
+    }
+
+    pub fn shift_enter_count(&self) -> usize {
+        self.shift_enter_count
+    }
+
+    pub fn backspace_count(&self) -> usize {
+        self.backspace_count
+    }
+
+    fn apply_char(&mut self, ch: char, pace: Duration, shift_enter_newlines: bool) {
+        if ch == '\n' {
+            if shift_enter_newlines {
+                self.buffer.push_str("\n");
+                self.shift_enter_count += 1;
+                self.keystrokes.push(SimulatedKeystroke::ShiftEnter {
+                    pace,
+                    extra_info: FLOWASR_INJECT_MAGIC,
+                });
+            } else {
+                self.buffer.push_str(" ");
+                self.keystrokes.push(SimulatedKeystroke::UnicodeChar {
+                    ch: ' ',
+                    utf16_units: 1,
+                    pace,
+                    extra_info: FLOWASR_INJECT_MAGIC,
+                });
+            }
+            return;
+        }
+        let mut s = [0u8; 4];
+        self.buffer.push_str(ch.encode_utf8(&mut s));
+        self.keystrokes.push(SimulatedKeystroke::UnicodeChar {
+            ch,
+            utf16_units: ch.len_utf16(),
+            pace,
+            extra_info: FLOWASR_INJECT_MAGIC,
+        });
+    }
+
+    fn apply_backspace(&mut self, pace: Duration) {
+        self.buffer.pop_graphemes(1);
+        self.backspace_count += 1;
+        self.keystrokes.push(SimulatedKeystroke::Backspace {
+            pace,
+            extra_info: FLOWASR_INJECT_MAGIC,
+        });
+    }
+}
+
+struct FakeHostState {
+    registered_hotkey: Option<TriggerHotkey>,
+    hook_policy: KeyboardHookPolicy,
+    session_active: bool,
+    safety_guard_active: bool,
+    auto_start: bool,
+    capsule_history: Vec<CapsuleState>,
+    notifications: Vec<(String, String)>,
+    events: VecDeque<HostEvent>,
+    input_box: SimulatedInputBox,
+    audio_sender: Option<Sender<AudioFrameEvent>>,
+    audio_stop_flag: Option<Arc<AtomicBool>>,
+    abort_injection_after_chars: Option<usize>,
+}
+
+/// Deterministic in-memory `DesktopHost` fake with a simulated target input box and shared
+/// `KeyboardHookPolicy` for fast, zero-GUI seam integration tests.
+pub struct FakeDesktopHost {
+    state: Mutex<FakeHostState>,
+}
+
+impl FakeDesktopHost {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(FakeHostState {
+                registered_hotkey: None,
+                hook_policy: KeyboardHookPolicy::new(TriggerHotkey::default().primary_vk()),
+                session_active: false,
+                safety_guard_active: false,
+                auto_start: false,
+                capsule_history: Vec::new(),
+                notifications: Vec::new(),
+                events: VecDeque::new(),
+                input_box: SimulatedInputBox::default(),
+                audio_sender: None,
+                audio_stop_flag: None,
+                abort_injection_after_chars: None,
+            }),
+        }
+    }
+
+    pub fn registered_trigger_hotkey(&self) -> Option<TriggerHotkey> {
+        self.state.lock().unwrap().registered_hotkey.clone()
+    }
+
+    pub fn last_capsule_state(&self) -> Option<CapsuleState> {
+        self.state.lock().unwrap().capsule_history.last().cloned()
+    }
+
+    pub fn capsule_history(&self) -> Vec<CapsuleState> {
+        self.state.lock().unwrap().capsule_history.clone()
+    }
+
+    pub fn notifications(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().notifications.clone()
+    }
+
+    pub fn input_box_snapshot(&self) -> SimulatedInputBox {
+        self.state.lock().unwrap().input_box.clone()
+    }
+
+    pub fn is_audio_capture_stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .audio_stop_flag
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Acquire))
+            .unwrap_or(true)
+    }
+
+    pub fn set_abort_injection_after_chars(&self, limit: Option<usize>) {
+        self.state.lock().unwrap().abort_injection_after_chars = limit;
+    }
+
+    pub fn press_physical_key(&self, vk_code: u16, timestamp_ms: u64) -> HookDecision {
+        self.simulate_key(vk_code, true, 0, timestamp_ms)
+    }
+
+    pub fn release_physical_key(&self, vk_code: u16, timestamp_ms: u64) -> HookDecision {
+        self.simulate_key(vk_code, false, 0, timestamp_ms)
+    }
+
+    pub fn simulate_key(
+        &self,
+        vk_code: u16,
+        is_down: bool,
+        extra_info: usize,
+        timestamp_ms: u64,
+    ) -> HookDecision {
+        let mut st = self.state.lock().unwrap();
+        let session_active = st.session_active;
+        let safety_guard_active = st.safety_guard_active;
+        let decision = st.hook_policy.evaluate(
+            vk_code,
+            is_down,
+            extra_info,
+            session_active,
+            safety_guard_active,
+            timestamp_ms,
+        );
+        if let Some(ev) = decision.event.clone() {
+            st.events.push_back(ev);
+        }
+        decision
+    }
+
+    pub fn push_host_event(&self, event: HostEvent) {
+        self.state.lock().unwrap().events.push_back(event);
+    }
+
+    pub fn push_audio_frame(&self, samples: Vec<f32>) {
+        if let Some(tx) = self.state.lock().unwrap().audio_sender.as_ref() {
+            let _ = tx.send(AudioFrameEvent::Pcm16k(samples));
+        }
+    }
+
+    pub fn push_audio_error(&self, message: impl Into<String>) {
+        if let Some(tx) = self.state.lock().unwrap().audio_sender.as_ref() {
+            let _ = tx.send(AudioFrameEvent::DeviceError(message.into()));
+        }
+    }
+}
+
+impl Default for FakeDesktopHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostEventSource for FakeDesktopHost {
+    fn pop_event(&self) -> Option<HostEvent> {
+        self.state.lock().unwrap().events.pop_front()
+    }
+}
+
+impl DesktopHost for FakeDesktopHost {
+    fn register_trigger_hotkey(&self, hotkey: TriggerHotkey) -> Result<(), HostError> {
+        let mut st = self.state.lock().unwrap();
+        st.hook_policy.set_trigger_vk(hotkey.primary_vk());
+        st.registered_hotkey = Some(hotkey);
+        Ok(())
+    }
+
+    fn set_session_active(&self, active: bool) {
+        self.state.lock().unwrap().session_active = active;
+    }
+
+    fn set_safety_guard_active(&self, active: bool) -> Result<(), HostError> {
+        self.state.lock().unwrap().safety_guard_active = active;
+        Ok(())
+    }
+
+    fn start_audio_capture(&self) -> Result<AudioStreamHandle, HostError> {
+        let (tx, handle, stop_flag) = AudioStreamHandle::channel();
+        let mut st = self.state.lock().unwrap();
+        st.audio_sender = Some(tx);
+        st.audio_stop_flag = Some(stop_flag);
+        Ok(handle)
+    }
+
+    fn inject_text_paced(
+        &self,
+        text: &str,
+        pace: Duration,
+        shift_enter_newlines: bool,
+    ) -> Result<usize, HostError> {
+        let mut st = self.state.lock().unwrap();
+        let limit = st.abort_injection_after_chars;
+        let mut injected = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if let Some(max) = limit {
+                if injected >= max {
+                    return Err(HostError::AbortedBySafetyGuard);
+                }
+            }
+            let normalized = if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            } else {
+                c
+            };
+            st.input_box.apply_char(normalized, pace, shift_enter_newlines);
+            injected += 1;
+        }
+        Ok(injected)
+    }
+
+    fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError> {
+        let mut st = self.state.lock().unwrap();
+        let limit = st.abort_injection_after_chars;
+        let mut sent = 0usize;
+        for _ in 0..count {
+            if let Some(max) = limit {
+                if sent >= max {
+                    return Err(HostError::AbortedBySafetyGuard);
+                }
+            }
+            st.input_box.apply_backspace(pace);
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    fn get_auto_start(&self) -> Result<bool, HostError> {
+        Ok(self.state.lock().unwrap().auto_start)
+    }
+
+    fn set_auto_start(&self, enabled: bool) -> Result<(), HostError> {
+        self.state.lock().unwrap().auto_start = enabled;
+        Ok(())
+    }
+
+    fn update_capsule(&self, state: CapsuleState) {
+        self.state.lock().unwrap().capsule_history.push(state);
+    }
+
+    fn notify_tray(&self, title: &str, body: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .notifications
+            .push((title.to_string(), body.to_string()));
+    }
+}
+
+/// Scripted in-memory `StreamingAsr` fake returning queued `StreamingUpdate`s on each audio frame.
+pub struct ScriptedStreamingFactory {
+    script: Mutex<VecDeque<StreamingUpdate>>,
+    flush_segment: Mutex<Option<Segment>>,
+}
+
+impl ScriptedStreamingFactory {
+    pub fn new(updates: Vec<StreamingUpdate>) -> Self {
+        Self {
+            script: Mutex::new(updates.into()),
+            flush_segment: Mutex::new(None),
+        }
+    }
+
+    pub fn enqueue_update(&self, update: StreamingUpdate) {
+        self.script.lock().unwrap().push_back(update);
+    }
+
+    pub fn set_flush_segment(&self, segment: Option<Segment>) {
+        *self.flush_segment.lock().unwrap() = segment;
+    }
+}
+
+struct ScriptedStream {
+    updates: VecDeque<StreamingUpdate>,
+    flush_segment: Option<Segment>,
+}
+
+impl StreamingAsr for ScriptedStream {
+    fn accept_waveform_16k(&mut self, _samples: &[f32]) -> Result<StreamingUpdate, InferenceError> {
+        Ok(self.updates.pop_front().unwrap_or_default())
+    }
+
+    fn flush_segment(&mut self) -> Result<Option<Segment>, InferenceError> {
+        Ok(self.flush_segment.take())
+    }
+
+    fn reset(&mut self) {
+        self.updates.clear();
+        self.flush_segment = None;
+    }
+}
+
+impl StreamingAsrFactory for ScriptedStreamingFactory {
+    fn create_stream(&self) -> Result<Box<dyn StreamingAsr>, InferenceError> {
+        let updates = self.script.lock().unwrap().clone();
+        let flush_segment = self.flush_segment.lock().unwrap().clone();
+        Ok(Box::new(ScriptedStream {
+            updates,
+            flush_segment,
+        }))
+    }
+}
+
+/// Deterministic in-memory `GpuLifecycle` fake tracking load/unload transitions.
+pub struct FakeGpuLifecycle {
+    loaded: AtomicBool,
+    estimated_vram_bytes: u64,
+}
+
+impl FakeGpuLifecycle {
+    pub fn new(estimated_vram_bytes: u64) -> Self {
+        Self {
+            loaded: AtomicBool::new(false),
+            estimated_vram_bytes,
+        }
+    }
+}
+
+impl GpuLifecycle for FakeGpuLifecycle {
+    fn load(&self) -> Result<(), InferenceError> {
+        self.loaded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn unload(&self) -> Result<(), InferenceError> {
+        self.loaded.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    fn estimated_vram_bytes(&self) -> u64 {
+        self.estimated_vram_bytes
+    }
+}
+
+/// Deterministic in-memory `InferenceBackend` fake for fast seam tests without model weights.
+pub struct FakeInferenceBackend {
+    streaming: ScriptedStreamingFactory,
+    second_pass: Option<Box<dyn SecondPassAsr>>,
+    revision: Option<Box<dyn RevisionEngine>>,
+    gpu: FakeGpuLifecycle,
+}
+
+impl FakeInferenceBackend {
+    pub fn new() -> Self {
+        Self {
+            streaming: ScriptedStreamingFactory::new(Vec::new()),
+            second_pass: None,
+            revision: None,
+            gpu: FakeGpuLifecycle::new(0),
+        }
+    }
+
+    pub fn with_live_stream_deltas(deltas: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let updates = deltas
+            .into_iter()
+            .map(|d| StreamingUpdate {
+                live_stream_delta: d.into(),
+                completed_segment: None,
+                audio_level: 0.4,
+            })
+            .collect();
+        Self {
+            streaming: ScriptedStreamingFactory::new(updates),
+            second_pass: None,
+            revision: None,
+            gpu: FakeGpuLifecycle::new(0),
+        }
+    }
+
+    pub fn with_second_pass(mut self, engine: Box<dyn SecondPassAsr>) -> Self {
+        self.second_pass = Some(engine);
+        self
+    }
+
+    pub fn with_revision(mut self, engine: Box<dyn RevisionEngine>) -> Self {
+        self.revision = Some(engine);
+        self
+    }
+
+    pub fn streaming_factory(&self) -> &ScriptedStreamingFactory {
+        &self.streaming
+    }
+}
+
+impl Default for FakeInferenceBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InferenceBackend for FakeInferenceBackend {
+    fn streaming_asr(&self) -> &dyn StreamingAsrFactory {
+        &self.streaming
+    }
+
+    fn second_pass_asr(&self) -> Option<&dyn SecondPassAsr> {
+        self.second_pass.as_deref()
+    }
+
+    fn revision_engine(&self) -> Option<&dyn RevisionEngine> {
+        self.revision.as_deref()
+    }
+
+    fn gpu_lifecycle(&self) -> &dyn GpuLifecycle {
+        &self.gpu
+    }
+}
+
+/// Simple deterministic `RevisionEngine` fake for tests needing Stage-3 stub responses.
+pub struct StaticRevisionEngine {
+    pub output: RevisionOutput,
+}
+
+impl RevisionEngine for StaticRevisionEngine {
+    fn warm_system_prompt(&self, _vocab: &PersonalVocabulary) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    fn revise(
+        &self,
+        _raw_transcript: &str,
+        _vocab: &PersonalVocabulary,
+    ) -> Result<RevisionOutput, InferenceError> {
+        Ok(self.output.clone())
+    }
+}

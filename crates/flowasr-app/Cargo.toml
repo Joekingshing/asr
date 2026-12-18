@@ -1,0 +1,13 @@
+[package]
+name = "flowasr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "FlowASR"
+path = "src/main.rs"
+
+[dependencies]
+flowasr-core.workspace = true
+flowasr-win32.workspace = true

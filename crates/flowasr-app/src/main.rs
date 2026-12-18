@@ -1,0 +1,156 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use flowasr_core::config::AppConfig;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+struct CliOptions {
+    config_path: Option<PathBuf>,
+    check_config: bool,
+}
+
+fn parse_cli_args() -> Result<CliOptions, String> {
+    let mut args = std::env::args().skip(1);
+    let mut config_path = None;
+    let mut check_config = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing value for --config".to_string())?;
+                config_path = Some(PathBuf::from(value));
+            }
+            "--check-config" => {
+                check_config = true;
+            }
+            other => {
+                return Err(format!("unrecognized argument: {other}"));
+            }
+        }
+    }
+
+    Ok(CliOptions {
+        config_path,
+        check_config,
+    })
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_cli_args() {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("FlowASR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let config_path = cli
+        .config_path
+        .unwrap_or_else(AppConfig::default_config_path);
+
+    let config = match AppConfig::load_or_create(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("FlowASR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cli.check_config {
+        println!(
+            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} typing_pace_ms={} shift_enter_newlines={} path={}",
+            config.trigger_hotkey,
+            config.trigger_mode,
+            config.typing_pace_ms,
+            config.shift_enter_newlines,
+            config_path.display()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(windows)]
+    {
+        if let Err(err) = run_windows_app(config) {
+            eprintln!("FlowASR runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = config;
+        eprintln!("FlowASR v1 targets native Windows 11. Run with --check-config to validate config.toml on non-Windows hosts.");
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_app(config: AppConfig) -> Result<(), String> {
+    use flowasr_core::domain::SessionPhase;
+    use flowasr_core::placeholder::PlaceholderInferenceBackend;
+    use flowasr_core::session::DictationController;
+    use flowasr_core::traits::DesktopHost;
+    use flowasr_win32::Win32DesktopHost;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let initial_hotkey = config.trigger_hotkey.clone();
+    let (host, event_rx, tray) =
+        Win32DesktopHost::start(initial_hotkey).map_err(|e| e.to_string())?;
+    let backend = Arc::new(PlaceholderInferenceBackend::default());
+
+    let host_for_worker = Arc::clone(&host);
+    let worker = thread::Builder::new()
+        .name("flowasr-controller".to_string())
+        .spawn(move || {
+            let mut controller =
+                match DictationController::new(config, host_for_worker.clone(), backend) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                        host_for_worker.request_tray_shutdown();
+                        return;
+                    }
+                };
+
+            while !controller.is_quit_requested() {
+                match event_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(ev) => {
+                        if let Err(err) = controller.handle_event(ev) {
+                            host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+
+                while let Ok(ev) = event_rx.try_recv() {
+                    if let Err(err) = controller.handle_event(ev) {
+                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                    }
+                }
+
+                if controller.phase() == SessionPhase::Listening {
+                    if let Err(err) = controller.pump_audio() {
+                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                    }
+                }
+            }
+
+            host_for_worker.request_tray_shutdown();
+        })
+        .map_err(|e| format!("failed to spawn controller thread: {e}"))?;
+
+    // Run Win32 System Tray message loop on the main thread until Quit is selected.
+    tray.run_message_loop();
+
+    // Ensure worker exits cleanly before dropping Win32DesktopHost (which unhooks WH_KEYBOARD_LL).
+    drop(host);
+    let _ = worker.join();
+    Ok(())
+}
