@@ -150,7 +150,7 @@ pub fn compute_conv_chunk_plan(n_mel_frames: usize) -> ConvChunkPlan {
     }
 }
 
-/// Formats Personal Vocabulary hotwords (and optional Stage-1 draft hint) into the
+/// Formats Personal Vocabulary terms (and optional Stage-1 draft hint) into the
 /// Qwen3-ASR system-turn context string that biases recognition toward domain terms.
 pub fn build_asr_context(vocab: &PersonalVocabulary, draft_hint: Option<&str>) -> String {
     let vocab_part = if vocab.terms.is_empty() {

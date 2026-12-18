@@ -143,7 +143,7 @@ fn radeon_780m_qwen3_asr_4_reference_wavs_accuracy_vocab_and_sub_300ms() {
         .transcribe_wav(wav_zh(), &vocab, None)
         .expect("warmup transcription");
 
-    // 1. Verify Personal Vocabulary hotword prompting on test_tech.wav:
+    // 1. Verify Personal Vocabulary biasing on test_tech.wav:
     let no_vocab_out = asr
         .transcribe_wav(wav_test_tech(), &PersonalVocabulary::new(Vec::new()), None)
         .expect("test_tech without Personal Vocabulary");
