@@ -1,0 +1,87 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer KCache { uint k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer VCache { uint v_cache[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint n_tokens;
+    float scale;
+} pc;
+
+// Supports up to 16 subgroups per 64-thread workgroup (covers subgroup sizes 4..64)
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg_val = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sg_val;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = sg_val;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        total += s_sg[s];
+    }
+    barrier();
+    return total;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || t >= pc.n_tokens) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint head_pairs = pc.head_dim >> 1u; // 64 for head_dim = 128
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+    uint kv_pairs = pc.n_kv_heads * head_pairs;
+
+    // Supports head_dim <= 128 (up to 64 f16 pairs -> 1 pair per thread)
+    bool active_lane = (tid < head_pairs);
+    uint q_base = (t * pc.n_heads + h) * pc.head_dim;
+    float q0 = active_lane ? q_buf[q_base + tid * 2u]      : 0.0;
+    float q1 = active_lane ? q_buf[q_base + tid * 2u + 1u] : 0.0;
+
+    float m_max = -3.402823466e+38;
+    float l_sum = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    uint seq_end = pc.start_pos + t + 1u;
+    uint kv_head_off = kv_h * head_pairs + tid;
+
+    for (uint p = 0u; p < seq_end; ++p) {
+        uint kv_idx = p * kv_pairs + kv_head_off;
+        vec2 kv_k = active_lane ? unpackHalf2x16(k_cache[kv_idx]) : vec2(0.0);
+        float partial = q0 * kv_k.x + q1 * kv_k.y;
+        float score = wg_sum(partial) * pc.scale;
+
+        float new_max = max(m_max, score);
+        float alpha = exp(m_max - new_max);
+        float beta  = exp(score - new_max);
+        l_sum = l_sum * alpha + beta;
+        m_max = new_max;
+
+        vec2 kv_v = active_lane ? unpackHalf2x16(v_cache[kv_idx]) : vec2(0.0);
+        acc0 = acc0 * alpha + beta * kv_v.x;
+        acc1 = acc1 * alpha + beta * kv_v.y;
+    }
+
+    if (active_lane) {
+        float inv_l = 1.0 / l_sum;
+        out_buf[q_base + tid * 2u]      = acc0 * inv_l;
+        out_buf[q_base + tid * 2u + 1u] = acc1 * inv_l;
+    }
+}

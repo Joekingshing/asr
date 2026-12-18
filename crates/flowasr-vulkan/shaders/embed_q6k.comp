@@ -1,0 +1,66 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TokenIds { uint token_ids[]; };
+layout(set = 0, binding = 1) readonly buffer Weights { uint16_t weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint n_embd;
+    uint n_tokens;
+} pc;
+
+uint load_u8(uint h_base, uint byte_off) {
+    uint w = uint(weights[h_base + (byte_off >> 1u)]);
+    return ((byte_off & 1u) == 0u) ? (w & 0xFFu) : (w >> 8u);
+}
+
+int load_i8(uint h_base, uint byte_off) {
+    return bitfieldExtract(int(load_u8(h_base, byte_off)), 0, 8);
+}
+
+void main() {
+    uint block_in_row = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    if (tok_idx >= pc.n_tokens) return;
+
+    uint num_blocks_per_row = pc.n_embd / 256u;
+    if (block_in_row >= num_blocks_per_row) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint half_idx = tid >> 5u;
+    uint l = tid & 31u;
+    uint is = l >> 4u;
+
+    uint token_id = token_ids[tok_idx];
+    uint block_idx = token_id * num_blocks_per_row + block_in_row;
+    uint h_base = block_idx * 105u;
+
+    uint ql_base = half_idx * 64u;
+    uint qh_base = 128u + half_idx * 32u;
+    uint sc_base = 192u + half_idx * 8u;
+
+    uint ql_lo = load_u8(h_base, ql_base + l);
+    uint ql_hi = load_u8(h_base, ql_base + l + 32u);
+    uint qh_b  = load_u8(h_base, qh_base + l);
+
+    int q1 = int((ql_lo & 0x0Fu) | ((qh_b & 0x03u) << 4u)) - 32;
+    int q2 = int((ql_hi & 0x0Fu) | (((qh_b >> 2u) & 0x03u) << 4u)) - 32;
+    int q3 = int((ql_lo >> 4u)   | (((qh_b >> 4u) & 0x03u) << 4u)) - 32;
+    int q4 = int((ql_hi >> 4u)   | (((qh_b >> 6u) & 0x03u) << 4u)) - 32;
+
+    float d = unpackHalf2x16(uint(weights[h_base + 104u])).x;
+    float s0 = float(load_i8(h_base, sc_base + is));
+    float s2 = float(load_i8(h_base, sc_base + is + 2u));
+    float s4 = float(load_i8(h_base, sc_base + is + 4u));
+    float s6 = float(load_i8(h_base, sc_base + is + 6u));
+
+    uint out_base = tok_idx * pc.n_embd + block_in_row * 256u + half_idx * 128u + l;
+    out_data[out_base]       = d * s0 * float(q1);
+    out_data[out_base + 32u] = d * s2 * float(q2);
+    out_data[out_base + 64u] = d * s4 * float(q3);
+    out_data[out_base + 96u] = d * s6 * float(q4);
+}
