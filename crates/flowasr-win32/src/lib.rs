@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod autostart;
 pub mod capsule;
 pub mod hotkey;
@@ -8,17 +9,17 @@ pub mod tray;
 
 #[cfg(windows)]
 pub mod host {
+    use crate::audio::win32_wasapi;
     use crate::autostart::win32_autostart::AutoStartRegistry;
     use crate::hotkey::{HookSharedState, KeyboardHookGuard};
     use crate::injector::PacedInjector;
     use crate::safety_guard::{current_foreground_hwnd, SafetyGuardHooks, SafetyGuardState};
     use crate::tray::win32_tray::{SystemTray, TrayMessenger};
     use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
-    use flowasr_core::traits::{AudioFrameEvent, AudioStreamHandle, DesktopHost, HostError};
+    use flowasr_core::traits::{AudioStreamHandle, DesktopHost, HostError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
-    use std::thread;
     use std::time::Duration;
 
     const NO_ABORTED_PROGRESS: usize = usize::MAX;
@@ -33,7 +34,6 @@ pub mod host {
         last_aborted_progress: AtomicUsize,
         tray_messenger: TrayMessenger,
         autostart: AutoStartRegistry,
-        placeholder_tick_interval: Duration,
     }
 
     impl Win32DesktopHost {
@@ -78,7 +78,6 @@ pub mod host {
                 last_aborted_progress: AtomicUsize::new(NO_ABORTED_PROGRESS),
                 tray_messenger,
                 autostart,
-                placeholder_tick_interval: Duration::from_millis(220),
             });
 
             Ok((host, event_rx, tray))
@@ -132,30 +131,7 @@ pub mod host {
         }
 
         fn start_audio_capture(&self) -> Result<AudioStreamHandle, HostError> {
-            // Walking-skeleton placeholder audio ticker (replaced by WASAPI capture in Ticket #6).
-            let (tx, handle, stop_flag) = AudioStreamHandle::channel();
-            let interval = self.placeholder_tick_interval;
-            thread::Builder::new()
-                .name("flowasr-skeleton-audio-ticker".to_string())
-                .spawn(move || {
-                    while !stop_flag.load(Ordering::Acquire) {
-                        if tx.send(AudioFrameEvent::Pcm16k(vec![0.0; 1600])).is_err() {
-                            break;
-                        }
-                        let mut slept = Duration::ZERO;
-                        let step = Duration::from_millis(20);
-                        while slept < interval && !stop_flag.load(Ordering::Acquire) {
-                            thread::sleep(step);
-                            slept += step;
-                        }
-                    }
-                    let _ = tx.send(AudioFrameEvent::Ended);
-                })
-                .map_err(|e| {
-                    HostError::AudioCapture(format!("failed to start audio ticker thread: {e}"))
-                })?;
-
-            Ok(handle)
+            win32_wasapi::start_wasapi_capture()
         }
 
         fn inject_text_paced(

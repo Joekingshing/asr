@@ -123,6 +123,7 @@ struct FakeHostState {
     input_box: SimulatedInputBox,
     audio_sender: Option<Sender<AudioFrameEvent>>,
     audio_stop_flag: Option<Arc<AtomicBool>>,
+    start_audio_error: Option<String>,
     abort_injection_after_chars: Option<usize>,
 }
 
@@ -154,6 +155,7 @@ impl FakeDesktopHost {
                 input_box: SimulatedInputBox::default(),
                 audio_sender: None,
                 audio_stop_flag: None,
+                start_audio_error: None,
                 abort_injection_after_chars: None,
             }),
         }
@@ -311,6 +313,14 @@ impl FakeDesktopHost {
             let _ = tx.send(AudioFrameEvent::DeviceError(message.into()));
         }
     }
+
+    pub fn disconnect_audio_stream(&self) {
+        self.state.lock().unwrap().audio_sender = None;
+    }
+
+    pub fn set_start_audio_error(&self, message: Option<String>) {
+        self.state.lock().unwrap().start_audio_error = message;
+    }
 }
 
 impl Default for FakeDesktopHost {
@@ -356,8 +366,11 @@ impl DesktopHost for FakeDesktopHost {
     }
 
     fn start_audio_capture(&self) -> Result<AudioStreamHandle, HostError> {
-        let (tx, handle, stop_flag) = AudioStreamHandle::channel();
         let mut st = self.state.lock().unwrap();
+        if let Some(err) = st.start_audio_error.clone() {
+            return Err(HostError::AudioCapture(err));
+        }
+        let (tx, handle, stop_flag) = AudioStreamHandle::channel();
         st.audio_sender = Some(tx);
         st.audio_stop_flag = Some(stop_flag);
         Ok(handle)
