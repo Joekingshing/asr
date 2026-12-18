@@ -109,6 +109,10 @@ struct FakeHostState {
     session_active: bool,
     safety_guard_active: bool,
     auto_start: bool,
+    tray_auto_start_checked: bool,
+    settings_window_open: bool,
+    settings_displayed_hotkey: Option<TriggerHotkey>,
+    settings_auto_start_checked: bool,
     capsule_history: Vec<CapsuleState>,
     notifications: Vec<(String, String)>,
     events: VecDeque<HostEvent>,
@@ -133,6 +137,10 @@ impl FakeDesktopHost {
                 session_active: false,
                 safety_guard_active: false,
                 auto_start: false,
+                tray_auto_start_checked: false,
+                settings_window_open: false,
+                settings_displayed_hotkey: None,
+                settings_auto_start_checked: false,
                 capsule_history: Vec::new(),
                 notifications: Vec::new(),
                 events: VecDeque::new(),
@@ -146,6 +154,26 @@ impl FakeDesktopHost {
 
     pub fn registered_trigger_hotkey(&self) -> Option<TriggerHotkey> {
         self.state.lock().unwrap().registered_hotkey.clone()
+    }
+
+    pub fn is_settings_window_open(&self) -> bool {
+        self.state.lock().unwrap().settings_window_open
+    }
+
+    pub fn settings_displayed_hotkey(&self) -> Option<TriggerHotkey> {
+        self.state.lock().unwrap().settings_displayed_hotkey.clone()
+    }
+
+    pub fn settings_auto_start_checked(&self) -> bool {
+        self.state.lock().unwrap().settings_auto_start_checked
+    }
+
+    pub fn tray_auto_start_checked(&self) -> bool {
+        self.state.lock().unwrap().tray_auto_start_checked
+    }
+
+    pub fn close_settings_window(&self) {
+        self.state.lock().unwrap().settings_window_open = false;
     }
 
     pub fn last_capsule_state(&self) -> Option<CapsuleState> {
@@ -243,6 +271,9 @@ impl DesktopHost for FakeDesktopHost {
     fn register_trigger_hotkey(&self, hotkey: TriggerHotkey) -> Result<(), HostError> {
         let mut st = self.state.lock().unwrap();
         st.hook_policy.set_trigger_vk(hotkey.primary_vk());
+        if st.settings_window_open {
+            st.settings_displayed_hotkey = Some(hotkey.clone());
+        }
         st.registered_hotkey = Some(hotkey);
         Ok(())
     }
@@ -315,12 +346,24 @@ impl DesktopHost for FakeDesktopHost {
     }
 
     fn set_auto_start(&self, enabled: bool) -> Result<(), HostError> {
-        self.state.lock().unwrap().auto_start = enabled;
+        let mut st = self.state.lock().unwrap();
+        st.auto_start = enabled;
+        st.tray_auto_start_checked = enabled;
+        if st.settings_window_open {
+            st.settings_auto_start_checked = enabled;
+        }
         Ok(())
     }
 
     fn update_capsule(&self, state: CapsuleState) {
         self.state.lock().unwrap().capsule_history.push(state);
+    }
+
+    fn show_settings_window(&self, hotkey: &TriggerHotkey, auto_start: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.settings_window_open = true;
+        st.settings_displayed_hotkey = Some(hotkey.clone());
+        st.settings_auto_start_checked = auto_start;
     }
 
     fn notify_tray(&self, title: &str, body: &str) {
@@ -433,6 +476,15 @@ impl FakeInferenceBackend {
     pub fn new() -> Self {
         Self {
             streaming: ScriptedStreamingFactory::new(Vec::new()),
+            second_pass: None,
+            revision: None,
+            gpu: FakeGpuLifecycle::new(0),
+        }
+    }
+
+    pub fn with_streaming_updates(updates: Vec<StreamingUpdate>) -> Self {
+        Self {
+            streaming: ScriptedStreamingFactory::new(updates),
             second_pass: None,
             revision: None,
             gpu: FakeGpuLifecycle::new(0),

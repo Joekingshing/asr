@@ -1,15 +1,19 @@
+pub mod autostart;
+pub mod capsule;
 pub mod hotkey;
 pub mod injector;
+pub mod settings_window;
 pub mod tray;
 
 #[cfg(windows)]
 pub mod host {
+    use crate::autostart::win32_autostart::AutoStartRegistry;
     use crate::hotkey::{HookSharedState, KeyboardHookGuard};
     use crate::injector::PacedInjector;
     use crate::tray::win32_tray::{SystemTray, TrayMessenger};
     use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
     use flowasr_core::traits::{AudioFrameEvent, AudioStreamHandle, DesktopHost, HostError};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
     use std::thread;
@@ -21,19 +25,35 @@ pub mod host {
         _hook_guard: KeyboardHookGuard,
         injector: PacedInjector,
         tray_messenger: TrayMessenger,
-        auto_start_stub: AtomicBool,
+        autostart: AutoStartRegistry,
         placeholder_tick_interval: Duration,
     }
 
     impl Win32DesktopHost {
-        /// Initializes the native Windows System Tray (on the current thread) and installs
-        /// the dedicated `WH_KEYBOARD_LL` Trigger Hotkey hook thread.
+        /// Initializes the native Windows System Tray (on the current thread), bottom status
+        /// capsule, lazily-created Settings window, current-user Windows `Run` auto-start
+        /// persistence, and the dedicated `WH_KEYBOARD_LL` Trigger Hotkey hook thread.
         pub fn start(
             initial_hotkey: TriggerHotkey,
         ) -> Result<(Arc<Self>, Receiver<HostEvent>, SystemTray), HostError> {
+            Self::start_with_autostart(initial_hotkey, AutoStartRegistry::new())
+        }
+
+        /// Initializes `Win32DesktopHost` using a custom `AutoStartRegistry` target (enables
+        /// isolated registry tests without modifying the user's real `FlowASR` Run entry).
+        pub fn start_with_autostart(
+            initial_hotkey: TriggerHotkey,
+            autostart: AutoStartRegistry,
+        ) -> Result<(Arc<Self>, Receiver<HostEvent>, SystemTray), HostError> {
             let (event_tx, event_rx) = mpsc::channel::<HostEvent>();
-            let (tray, tray_messenger) = SystemTray::create(event_tx.clone())?;
+            let initial_auto_start = autostart.is_enabled().unwrap_or(false);
             let hook_shared = Arc::new(HookSharedState::new(&initial_hotkey));
+            let (tray, tray_messenger) = SystemTray::create(
+                event_tx.clone(),
+                initial_hotkey,
+                initial_auto_start,
+                Arc::clone(&hook_shared.capture_target_hwnd),
+            )?;
             let hook_guard = KeyboardHookGuard::spawn(Arc::clone(&hook_shared), event_tx)?;
 
             let host = Arc::new(Self {
@@ -41,11 +61,16 @@ pub mod host {
                 _hook_guard: hook_guard,
                 injector: PacedInjector::new(),
                 tray_messenger,
-                auto_start_stub: AtomicBool::new(false),
+                autostart,
                 placeholder_tick_interval: Duration::from_millis(220),
             });
 
             Ok((host, event_rx, tray))
+        }
+
+        /// Returns whether the System Tray menu's `Auto-Start on Login` item is currently checked.
+        pub fn is_tray_auto_start_checked(&self) -> bool {
+            self.tray_messenger.is_auto_start_checked()
         }
 
         /// Requests the System Tray message loop to exit cleanly.
@@ -59,6 +84,7 @@ pub mod host {
             self.hook_shared
                 .trigger_vk
                 .store(hotkey.primary_vk(), Ordering::Release);
+            self.tray_messenger.sync_hotkey(&hotkey);
             Ok(())
         }
 
@@ -135,16 +161,21 @@ pub mod host {
         }
 
         fn get_auto_start(&self) -> Result<bool, HostError> {
-            Ok(self.auto_start_stub.load(Ordering::Acquire))
+            self.autostart.is_enabled()
         }
 
         fn set_auto_start(&self, enabled: bool) -> Result<(), HostError> {
-            self.auto_start_stub.store(enabled, Ordering::Release);
+            self.autostart.set_enabled_for_current_exe(enabled)?;
+            self.tray_messenger.sync_auto_start(enabled);
             Ok(())
         }
 
         fn update_capsule(&self, state: CapsuleState) {
             self.tray_messenger.update_capsule(&state);
+        }
+
+        fn show_settings_window(&self, hotkey: &TriggerHotkey, auto_start: bool) {
+            self.tray_messenger.open_settings(hotkey, auto_start);
         }
 
         fn notify_tray(&self, title: &str, body: &str) {
@@ -155,3 +186,7 @@ pub mod host {
 
 #[cfg(windows)]
 pub use host::Win32DesktopHost;
+#[cfg(windows)]
+pub use tray::win32_tray::{
+    notify_existing_instance_to_open_settings, InstanceAcquisition, SingleInstanceGuard,
+};

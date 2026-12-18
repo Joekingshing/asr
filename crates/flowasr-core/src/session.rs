@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigError};
 use crate::domain::{
     sanitize_live_stream_text, CapsuleState, DictationSession, HostEvent, InjectedBuffer,
     SessionPhase, TriggerMode,
@@ -7,6 +7,7 @@ use crate::traits::{
     AudioFrameEvent, AudioStreamHandle, DesktopHost, HostError, InferenceBackend, InferenceError,
     StreamingAsr,
 };
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,11 +18,14 @@ pub enum ControllerError {
     Host(#[from] HostError),
     #[error(transparent)]
     Inference(#[from] InferenceError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 /// Orchestrates Dictation Session lifecycle across the `DesktopHost` and `InferenceBackend` seams.
 pub struct DictationController {
     config: AppConfig,
+    config_path: Option<PathBuf>,
     host: Arc<dyn DesktopHost>,
     backend: Arc<dyn InferenceBackend>,
     active_session: Option<DictationSession>,
@@ -40,12 +44,31 @@ impl DictationController {
         host: Arc<dyn DesktopHost>,
         backend: Arc<dyn InferenceBackend>,
     ) -> Result<Self, ControllerError> {
+        Self::init(config, None, host, backend)
+    }
+
+    pub fn with_config_path(
+        config: AppConfig,
+        config_path: PathBuf,
+        host: Arc<dyn DesktopHost>,
+        backend: Arc<dyn InferenceBackend>,
+    ) -> Result<Self, ControllerError> {
+        Self::init(config, Some(config_path), host, backend)
+    }
+
+    fn init(
+        config: AppConfig,
+        config_path: Option<PathBuf>,
+        host: Arc<dyn DesktopHost>,
+        backend: Arc<dyn InferenceBackend>,
+    ) -> Result<Self, ControllerError> {
         host.register_trigger_hotkey(config.trigger_hotkey.clone())?;
         host.set_session_active(false);
         host.update_capsule(CapsuleState::Hidden);
 
         Ok(Self {
             config,
+            config_path,
             host,
             backend,
             active_session: None,
@@ -61,6 +84,10 @@ impl DictationController {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -156,13 +183,20 @@ impl DictationController {
                 }
                 self.quit_requested = true;
             }
-            HostEvent::TrayOpenSettingsRequested => {}
+            HostEvent::TrayOpenSettingsRequested => {
+                let auto_start = self.host.get_auto_start()?;
+                self.host
+                    .show_settings_window(&self.config.trigger_hotkey, auto_start);
+            }
             HostEvent::TrayToggleAutoStartRequested => {
                 let current = self.host.get_auto_start()?;
                 self.host.set_auto_start(!current)?;
             }
             HostEvent::SettingsTriggerHotkeyChanged(new_hotkey) => {
                 self.host.register_trigger_hotkey(new_hotkey.clone())?;
+                if let Some(path) = self.config_path.as_deref() {
+                    AppConfig::persist_trigger_hotkey(path, &new_hotkey)?;
+                }
                 self.config.trigger_hotkey = new_hotkey;
             }
             HostEvent::SettingsAutoStartChanged(enabled) => {
@@ -293,9 +327,13 @@ impl DictationController {
             None => return Ok(()),
         };
 
-        self.host.update_capsule(CapsuleState::Listening {
-            audio_level: update.audio_level,
-        });
+        let audio_level = if update.audio_level.is_finite() {
+            update.audio_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.host
+            .update_capsule(CapsuleState::Listening { audio_level });
 
         if !update.live_stream_delta.is_empty() {
             let sanitized = sanitize_live_stream_text(
