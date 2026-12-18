@@ -8,6 +8,7 @@ description = "Pure-Rust Vulkan 1.3 RDNA 3 Qwen3 GPU inference engine for FlowAS
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
 fancy-regex = "0.11"
+flowasr-core.workspace = true
 half = "2"
 thiserror.workspace = true
 

@@ -1,4 +1,5 @@
 pub mod audio_mel;
+pub mod backend;
 pub mod gguf;
 pub mod kv_cache;
 pub mod qwen3;
@@ -18,6 +19,7 @@ use crate::qwen3::{ForwardTimings, Qwen3GpuModel};
 use crate::speculative::SpeculativeConfig;
 use crate::tokenizer::{PersonalVocabulary, Qwen3Tokenizer};
 use crate::vk::{GpuDeviceInfo, VulkanContext};
+pub use backend::{GpuPipelineTelemetry, VulkanGpuBackend, VulkanGpuConfig};
 pub use qwen3_asr::{AsrConfig, AsrTimings, AsrTranscription, Qwen3AsrEngine};
 
 const REVISION_PROMPT_SUFFIX: &str =

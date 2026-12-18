@@ -104,7 +104,9 @@ dependencies = [
 name = "flowasr-app"
 version = "0.1.0"
 dependencies = [
+ "flowasr-asr-stream",
  "flowasr-core",
+ "flowasr-vulkan",
  "flowasr-win32",
 ]
 
@@ -137,6 +139,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "fancy-regex",
+ "flowasr-core",
  "half",
  "thiserror",
 ]

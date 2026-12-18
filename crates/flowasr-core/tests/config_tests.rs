@@ -201,3 +201,72 @@ revision_model = "custom.gguf"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn config_supports_all_three_memory_modes_snake_and_kebab_aliases_and_documents_model_paths() {
+    let dir = unique_temp_dir("memory_modes_aliases");
+
+    let cases = [
+        ("tiered-idle-unload", MemoryMode::TieredIdleUnload),
+        ("idle_unload", MemoryMode::TieredIdleUnload),
+        ("idle-unload", MemoryMode::TieredIdleUnload),
+        ("always-resident", MemoryMode::AlwaysResident),
+        ("always_resident", MemoryMode::AlwaysResident),
+        ("full-unload", MemoryMode::FullUnload),
+        ("full_unload", MemoryMode::FullUnload),
+    ];
+
+    for (idx, (raw_mode, expected_mode)) in cases.iter().enumerate() {
+        let path = dir.join(format!("mode_{idx}.toml"));
+        let body = format!(
+            r#"
+memory_mode = "{raw_mode}"
+idle_unload_secs = 420
+
+[models]
+streaming_asr_dir = "custom/zipformer"
+second_pass_asr_model = "custom/qwen3-asr.gguf"
+revision_model = "custom/qwen3-1.7b.gguf"
+"#
+        );
+        fs::write(&path, body).expect("write mode config");
+
+        let cfg = AppConfig::load_or_create(&path)
+            .unwrap_or_else(|e| panic!("failed to parse memory_mode='{raw_mode}': {e}"));
+        assert_eq!(cfg.memory_mode, *expected_mode);
+        assert_eq!(cfg.gpu_idle_unload_secs, 420);
+        assert_eq!(
+            cfg.models.streaming_zipformer_dir,
+            PathBuf::from("custom/zipformer")
+        );
+        assert_eq!(
+            cfg.models.second_pass_asr_model,
+            PathBuf::from("custom/qwen3-asr.gguf")
+        );
+        assert_eq!(
+            cfg.models.revision_model,
+            PathBuf::from("custom/qwen3-1.7b.gguf")
+        );
+    }
+
+    let default_toml = AppConfig::default_commented_toml();
+    for required_doc in [
+        "memory_mode",
+        "idle_unload",
+        "always_resident",
+        "full_unload",
+        "idle_unload_secs",
+        "gpu_idle_unload_secs",
+        "streaming_asr_dir",
+        "streaming_zipformer_dir",
+        "second_pass_asr_model",
+        "revision_model",
+    ] {
+        assert!(
+            default_toml.contains(required_doc),
+            "default config.toml comments should clearly document '{required_doc}'"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

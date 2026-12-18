@@ -10,6 +10,7 @@ use crate::audio_mel::{
 };
 use crate::gguf::{GgmlType, GgufFile, Qwen3AsrHyperParams};
 use crate::kv_cache::KvCache;
+use crate::speculative::{run_speculative_greedy, SpeculativeConfig, SpeculativeTarget};
 use crate::tokenizer::{PersonalVocabulary, Qwen3Tokenizer};
 use crate::vk::memory::MemoryUsage;
 use crate::vk::shaders;
@@ -20,6 +21,7 @@ const MAX_AUDIO_CHUNKS: usize = 32; // up to 32 seconds per Segment
 const MAX_AUDIO_TOKENS: usize = MAX_AUDIO_CHUNKS * QWEN3_ASR_CHUNK_OUTPUT_FRAMES; // 416
 const CONV_CHUNK_BATCH: usize = 2; // bounds im2col scratch to ~27.6 MiB
 const MAX_PREFILL_CHUNK: usize = 512;
+const MAX_SPEC_VERIFY_BATCH: usize = 16; // 1 pending token + up to 15 Stage-1 draft tokens
 const AUDIO_LAYERNORM_EPS: f32 = 1e-5;
 
 const GEMM_FLAG_BIAS: u32 = 1;
@@ -391,6 +393,28 @@ struct CountPush {
     count: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArgmaxBatchPush {
+    vocab_size: u32,
+    n_rows: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WmmaQuantPush {
+    k: u32,
+    n: u32,
+    m: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgmaxMode {
+    None,
+    LastOnly,
+    AllRows,
+}
+
 // ============================================================================
 // GPU Weight & Pipeline Containers
 // ============================================================================
@@ -465,6 +489,8 @@ struct AsrPipelines {
     gemm_q8_0: ComputePipeline,
     gemm_q4k: ComputePipeline,
     gemm_q6k: ComputePipeline,
+    wmma_q4k: ComputePipeline,
+    wmma_q6k: ComputePipeline,
     matvec_q4k: ComputePipeline,
     matvec_q4k_swiglu: ComputePipeline,
     matvec_q6k: ComputePipeline,
@@ -481,6 +507,7 @@ struct AsrPipelines {
     silu_mul: ComputePipeline,
     residual_add: ComputePipeline,
     argmax: ComputePipeline,
+    argmax_batch: ComputePipeline,
 }
 
 struct AsrScratchBuffers {
@@ -605,6 +632,16 @@ impl Qwen3AsrGpuModel {
                 3,
                 std::mem::size_of::<GemmQuantPush>() as u32,
             )?,
+            wmma_q4k: ctx.create_compute_pipeline_wave32(
+                shaders::WMMA_Q4K_SPV,
+                3,
+                std::mem::size_of::<WmmaQuantPush>() as u32,
+            )?,
+            wmma_q6k: ctx.create_compute_pipeline_wave32(
+                shaders::WMMA_Q6K_SPV,
+                3,
+                std::mem::size_of::<WmmaQuantPush>() as u32,
+            )?,
             matvec_q4k: ctx.create_compute_pipeline_wave32(
                 shaders::AUDIO_MATVEC_Q4K_SPV,
                 3,
@@ -684,6 +721,11 @@ impl Qwen3AsrGpuModel {
                 shaders::ARGMAX_SPV,
                 2,
                 std::mem::size_of::<CountPush>() as u32,
+            )?,
+            argmax_batch: ctx.create_compute_pipeline(
+                shaders::WMMA_ARGMAX_BATCH_SPV,
+                2,
+                std::mem::size_of::<ArgmaxBatchPush>() as u32,
             )?,
         };
 
@@ -827,7 +869,10 @@ impl Qwen3AsrGpuModel {
                 (MAX_PREFILL_CHUNK * 4) as u64,
                 MemoryUsage::HostUpload,
             )?,
-            argmax_host: ctx.allocate_buffer(16, MemoryUsage::HostReadback)?,
+            argmax_host: ctx.allocate_buffer(
+                (MAX_SPEC_VERIFY_BATCH * 4) as u64,
+                MemoryUsage::HostReadback,
+            )?,
 
             mel_dev: ctx.allocate_buffer(mel_max_bytes, MemoryUsage::DeviceLocal)?,
             conv_im2col: ctx.allocate_buffer(im2col_bytes, MemoryUsage::DeviceLocal)?,
@@ -852,7 +897,7 @@ impl Qwen3AsrGpuModel {
             dec_proj: ctx.allocate_buffer(dec_embd_bytes, MemoryUsage::DeviceLocal)?,
             dec_ffn_act: ctx.allocate_buffer(dec_ffn_bytes, MemoryUsage::DeviceLocal)?,
             dec_logits: ctx.allocate_buffer(
-                (hp.llm.vocab_size * 4) as u64,
+                (MAX_SPEC_VERIFY_BATCH * hp.llm.vocab_size * 4) as u64,
                 MemoryUsage::DeviceLocal,
             )?,
             argmax_part_vals: ctx.allocate_buffer(
@@ -867,7 +912,10 @@ impl Qwen3AsrGpuModel {
                 (MAX_PREFILL_CHUNK * 4) as u64,
                 MemoryUsage::DeviceLocal,
             )?,
-            argmax_dev: ctx.allocate_buffer(16, MemoryUsage::DeviceLocal)?,
+            argmax_dev: ctx.allocate_buffer(
+                (MAX_SPEC_VERIFY_BATCH * 4) as u64,
+                MemoryUsage::DeviceLocal,
+            )?,
         };
 
         let owned_vram_bytes = ctx
@@ -1315,13 +1363,16 @@ impl Qwen3AsrGpuModel {
 
     /// Runs multimodal prompt prefill (splicing GPU-resident `audio_embeds` at
     /// `[audio_pad_start .. audio_pad_start + n_audio_frames]` directly on GPU) followed by
-    /// greedy autoregressive decoding on the shared `Qwen3-0.6B` decoder.
+    /// greedy decoding on the shared `Qwen3-0.6B` decoder. When `draft_source_tokens` is
+    /// provided (from Stage-1 Live Stream), runs batched WMMA speculative draft verification
+    /// for bit-identical greedy output at higher throughput.
     fn decode_with_spliced_audio(
         &mut self,
         prompt_tokens: &[u32],
         audio_pad_start: usize,
         n_audio_frames: usize,
         max_new_tokens: usize,
+        draft_source_tokens: Option<&[u32]>,
         is_stop: impl Fn(u32) -> bool,
     ) -> Result<(Vec<u32>, f64, f64)> {
         if prompt_tokens.len() + max_new_tokens > self.kv_cache.max_seq_len() {
@@ -1359,29 +1410,50 @@ impl Qwen3AsrGpuModel {
                 None
             };
 
-            if let Some(tok) = self.forward_llm_batch(chunk, splice, is_last)? {
+            let mode = if is_last {
+                ArgmaxMode::LastOnly
+            } else {
+                ArgmaxMode::None
+            };
+            let toks = self.forward_llm_batch(chunk, splice, mode)?;
+            if let Some(&tok) = toks.first() {
                 next_token = tok;
             }
             offset = chunk_end;
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
-        // Autoregressive greedy decode loop (Wave32 uvec4 + FlashDecoding!)
-        let mut generated = Vec::with_capacity(max_new_tokens);
         let decode_start = Instant::now();
-        if max_new_tokens > 0 && !is_stop(next_token) {
-            generated.push(next_token);
-            while generated.len() < max_new_tokens {
-                let tok = self
-                    .forward_llm_batch(&[next_token], None, true)?
-                    .expect("decode step always computes argmax");
-                next_token = tok;
-                if is_stop(next_token) {
-                    break;
+        let generated = if let Some(source_tokens) = draft_source_tokens.filter(|s| s.len() >= 2) {
+            let (gen_ids, _stats) = run_speculative_greedy(
+                self,
+                source_tokens,
+                next_token,
+                max_new_tokens,
+                SpeculativeConfig {
+                    max_draft_tokens: MAX_SPEC_VERIFY_BATCH - 1,
+                    max_ngram: 4,
+                    min_ngram: 1,
+                },
+                is_stop,
+            )?;
+            gen_ids
+        } else {
+            // Autoregressive greedy decode loop (Wave32 uvec4 + FlashDecoding!)
+            let mut gen_ids = Vec::with_capacity(max_new_tokens);
+            if max_new_tokens > 0 && !is_stop(next_token) {
+                gen_ids.push(next_token);
+                while gen_ids.len() < max_new_tokens {
+                    let toks = self.forward_llm_batch(&[next_token], None, ArgmaxMode::LastOnly)?;
+                    next_token = toks[0];
+                    if is_stop(next_token) {
+                        break;
+                    }
+                    gen_ids.push(next_token);
                 }
-                generated.push(next_token);
             }
-        }
+            gen_ids
+        };
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
 
         Ok((generated, prefill_ms, decode_ms))
@@ -1391,12 +1463,17 @@ impl Qwen3AsrGpuModel {
         &mut self,
         tokens: &[u32],
         audio_splice: Option<(usize, usize, usize)>,
-        compute_next_token: bool,
-    ) -> Result<Option<u32>> {
+        argmax_mode: ArgmaxMode,
+    ) -> Result<Vec<u32>> {
         let m = tokens.len();
         if m == 0 || m > MAX_PREFILL_CHUNK {
             return Err(VulkanEngineError::Model(format!(
                 "invalid LLM batch size {m} (must be 1..={MAX_PREFILL_CHUNK})"
+            )));
+        }
+        if argmax_mode == ArgmaxMode::AllRows && m > MAX_SPEC_VERIFY_BATCH {
+            return Err(VulkanEngineError::Model(format!(
+                "invalid speculative verify batch size {m} (must be 1..={MAX_SPEC_VERIFY_BATCH})"
             )));
         }
 
@@ -1674,8 +1751,12 @@ impl Qwen3AsrGpuModel {
                     (m_u32, 1, 1),
                 );
                 self.ctx.cmd_compute_barrier(cmd);
-            } else if compute_next_token {
-                // Only the final token is needed for LM head; fuse dec_x[m-1] += dec_proj[m-1] + output_norm!
+            } else if argmax_mode != ArgmaxMode::None {
+                let (n_rows, src_row_offset) = match argmax_mode {
+                    ArgmaxMode::LastOnly => (1, m_u32 - 1),
+                    ArgmaxMode::AllRows => (m_u32, 0),
+                    ArgmaxMode::None => unreachable!(),
+                };
                 self.ctx.cmd_dispatch(
                     cmd,
                     &self.pipelines.res_rms_norm,
@@ -1687,75 +1768,104 @@ impl Qwen3AsrGpuModel {
                     ],
                     as_bytes(&RmsNormPush {
                         dim: n_embd,
-                        n_rows: 1,
-                        src_row_offset: m_u32 - 1,
+                        n_rows,
+                        src_row_offset,
                         eps,
                     }),
-                    (1, 1, 1),
+                    (n_rows, 1, 1),
                 );
                 self.ctx.cmd_compute_barrier(cmd);
             }
         }
 
-        // 5. Fused LM Head + 2-Stage Parallel Argmax on the last token
-        if compute_next_token {
-            let lm_head = self.output_weight.as_ref().unwrap_or(&self.token_embd);
-            if lm_head.ggml_type == GgmlType::Q4K {
-                let n_groups = div_ceil(lm_head.out_dim, 64);
-                self.ctx.cmd_dispatch(
-                    cmd,
-                    &self.pipelines.lm_head_q4k,
-                    &[
-                        &self.scratch.dec_norm,
-                        &lm_head.buffer,
-                        &self.scratch.argmax_part_vals,
-                        &self.scratch.argmax_part_idxs,
-                    ],
-                    as_bytes(&FastMatvecPush {
-                        k: lm_head.in_dim,
-                        n: lm_head.out_dim,
-                    }),
-                    (n_groups, 1, 1),
-                );
-                self.ctx.cmd_compute_barrier(cmd);
+        // 5. LM Head + Argmax (fused single-row fast path or batched WMMA speculative verification)
+        let out_count: usize = match argmax_mode {
+            ArgmaxMode::None => 0,
+            ArgmaxMode::LastOnly => {
+                let lm_head = self.output_weight.as_ref().unwrap_or(&self.token_embd);
+                if lm_head.ggml_type == GgmlType::Q4K {
+                    let n_groups = div_ceil(lm_head.out_dim, 64);
+                    self.ctx.cmd_dispatch(
+                        cmd,
+                        &self.pipelines.lm_head_q4k,
+                        &[
+                            &self.scratch.dec_norm,
+                            &lm_head.buffer,
+                            &self.scratch.argmax_part_vals,
+                            &self.scratch.argmax_part_idxs,
+                        ],
+                        as_bytes(&FastMatvecPush {
+                            k: lm_head.in_dim,
+                            n: lm_head.out_dim,
+                        }),
+                        (n_groups, 1, 1),
+                    );
+                    self.ctx.cmd_compute_barrier(cmd);
 
-                self.ctx.cmd_dispatch(
-                    cmd,
-                    &self.pipelines.argmax_reduce,
-                    &[
-                        &self.scratch.argmax_part_vals,
-                        &self.scratch.argmax_part_idxs,
-                        &self.scratch.argmax_dev,
-                    ],
-                    as_bytes(&CountPush { count: n_groups }),
-                    (1, 1, 1),
-                );
-            } else {
+                    self.ctx.cmd_dispatch(
+                        cmd,
+                        &self.pipelines.argmax_reduce,
+                        &[
+                            &self.scratch.argmax_part_vals,
+                            &self.scratch.argmax_part_idxs,
+                            &self.scratch.argmax_dev,
+                        ],
+                        as_bytes(&CountPush { count: n_groups }),
+                        (1, 1, 1),
+                    );
+                } else {
+                    self.cmd_llm_matmul(
+                        cmd,
+                        &self.scratch.dec_norm,
+                        lm_head,
+                        &self.scratch.dec_logits,
+                        1,
+                    )?;
+                    self.ctx.cmd_compute_barrier(cmd);
+
+                    self.ctx.cmd_dispatch(
+                        cmd,
+                        &self.pipelines.argmax,
+                        &[&self.scratch.dec_logits, &self.scratch.argmax_dev],
+                        as_bytes(&CountPush {
+                            count: self.hp.llm.vocab_size as u32,
+                        }),
+                        (1, 1, 1),
+                    );
+                }
+                1
+            }
+            ArgmaxMode::AllRows => {
+                let lm_head = self.output_weight.as_ref().unwrap_or(&self.token_embd);
                 self.cmd_llm_matmul(
                     cmd,
                     &self.scratch.dec_norm,
                     lm_head,
                     &self.scratch.dec_logits,
-                    1,
+                    m_u32,
                 )?;
                 self.ctx.cmd_compute_barrier(cmd);
 
                 self.ctx.cmd_dispatch(
                     cmd,
-                    &self.pipelines.argmax,
+                    &self.pipelines.argmax_batch,
                     &[&self.scratch.dec_logits, &self.scratch.argmax_dev],
-                    as_bytes(&CountPush {
-                        count: self.hp.llm.vocab_size as u32,
+                    as_bytes(&ArgmaxBatchPush {
+                        vocab_size: self.hp.llm.vocab_size as u32,
+                        n_rows: m_u32,
                     }),
-                    (1, 1, 1),
+                    (m_u32, 1, 1),
                 );
+                m
             }
-            self.ctx.cmd_compute_to_transfer_barrier(cmd);
+        };
 
+        if out_count > 0 {
+            self.ctx.cmd_compute_to_transfer_barrier(cmd);
             let copy_argmax = [vk::BufferCopy {
                 src_offset: 0,
                 dst_offset: 0,
-                size: 4,
+                size: (out_count * 4) as u64,
             }];
             unsafe {
                 self.ctx.device.cmd_copy_buffer(
@@ -1769,11 +1879,11 @@ impl Qwen3AsrGpuModel {
 
         self.ctx.submit_and_wait(cmd)?;
 
-        if compute_next_token {
-            Ok(Some(self.scratch.argmax_host.read_u32_at(0)?))
-        } else {
-            Ok(None)
+        let mut results = Vec::with_capacity(out_count);
+        for i in 0..out_count {
+            results.push(self.scratch.argmax_host.read_u32_at(i)?);
         }
+        Ok(results)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1873,6 +1983,27 @@ impl Qwen3AsrGpuModel {
                 (div_ceil(w.out_dim, rows_per_wg), 1, 1),
             );
             Ok(())
+        } else if m <= 16 && matches!(w.ggml_type, GgmlType::Q4K | GgmlType::Q6K) {
+            // Small-batch WMMA fast path (BM=32 skipping upper 16 rows when M <= 16, BK=64/128)
+            // used by Stage-1-seeded speculative draft verification.
+            let pipeline = match w.ggml_type {
+                GgmlType::Q4K => &self.pipelines.wmma_q4k,
+                GgmlType::Q6K => &self.pipelines.wmma_q6k,
+                _ => unreachable!(),
+            };
+            let push = WmmaQuantPush {
+                k: w.in_dim,
+                n: w.out_dim,
+                m,
+            };
+            self.ctx.cmd_dispatch(
+                cmd,
+                pipeline,
+                &[x, &w.buffer, y],
+                as_bytes(&push),
+                (div_ceil(w.out_dim, 32), div_ceil(m, 32), 1),
+            );
+            Ok(())
         } else {
             let pipeline = match w.ggml_type {
                 GgmlType::Q4K => &self.pipelines.gemm_q4k,
@@ -1944,6 +2075,26 @@ impl Qwen3AsrGpuModel {
             (gx, n_tokens, 1),
         );
         Ok(())
+    }
+}
+
+impl SpeculativeTarget for Qwen3AsrGpuModel {
+    type Error = VulkanEngineError;
+
+    fn kv_seq_len(&self) -> usize {
+        self.kv_cache.seq_len()
+    }
+
+    fn verify_batch(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        if tokens.len() == 1 {
+            self.forward_llm_batch(tokens, None, ArgmaxMode::LastOnly)
+        } else {
+            self.forward_llm_batch(tokens, None, ArgmaxMode::AllRows)
+        }
+    }
+
+    fn rollback_kv(&mut self, new_len: usize) -> Result<()> {
+        self.kv_cache.truncate(new_len)
     }
 }
 
@@ -2097,15 +2248,35 @@ impl Qwen3AsrEngine {
         let audio_frames = model.run_audio_encoder(&mel)?;
         let audio_encoder_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
 
+        // Keep the ChatML system context strictly Personal Vocabulary so greedy output is
+        // bit-identical to standard decoding and noisy Stage-1 drafts can never bias recognition.
+        // Instead, use Stage-1's live transcript tokens to seed batched WMMA speculative draft verification!
         let (prompt_tokens, audio_pad_start) = build_asr_prompt_tokens(
             &self.tokenizer,
             audio_frames,
             vocab,
             self.config.force_language.as_deref(),
-            draft_hint,
+            None,
             self.special_ids,
         )?;
         let prompt_len = prompt_tokens.len();
+
+        let draft_source_tokens = match draft_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hint) => {
+                let encoded = self.tokenizer.encode(hint, false)?;
+                if encoded.is_empty() {
+                    None
+                } else {
+                    let mut source = Vec::with_capacity(encoded.len() + 1);
+                    if let Some(asr_tag) = self.special_ids.asr_text {
+                        source.push(asr_tag);
+                    }
+                    source.extend_from_slice(&encoded);
+                    Some(source)
+                }
+            }
+            None => None,
+        };
 
         let tokenizer = &self.tokenizer;
         let (token_ids, prefill_ms, decode_ms) = model.decode_with_spliced_audio(
@@ -2113,6 +2284,7 @@ impl Qwen3AsrEngine {
             audio_pad_start,
             audio_frames,
             self.config.max_new_tokens,
+            draft_source_tokens.as_deref(),
             |id| tokenizer.is_stop_token(id),
         )?;
 

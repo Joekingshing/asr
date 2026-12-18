@@ -36,6 +36,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelPathsConfig {
+    #[serde(alias = "streaming_asr_dir")]
     pub streaming_zipformer_dir: PathBuf,
     pub second_pass_asr_model: PathBuf,
     pub revision_model: PathBuf,
@@ -69,9 +70,11 @@ pub struct AppConfig {
     pub pause_silence_ms: u64,
     /// Optional long-silence timeout (seconds) to automatically stop a Dictation Session.
     pub long_silence_auto_stop_secs: Option<u64>,
-    /// Memory residency mode: `tiered-idle-unload` (default), `always-resident`, or `full-unload`.
+    /// Memory residency mode: `tiered-idle-unload` (`idle_unload`, default),
+    /// `always-resident` (`always_resident`), or `full-unload` (`full_unload`).
     pub memory_mode: MemoryMode,
     /// Idle duration (seconds) before unloading GPU models from VRAM (default 300 s = 5 min).
+    #[serde(alias = "idle_unload_secs")]
     pub gpu_idle_unload_secs: u64,
     /// User-maintained domain terms and proper nouns for recognition and Revision casing.
     pub personal_vocabulary: PersonalVocabulary,
@@ -129,10 +132,13 @@ pause_silence_ms = 800
 # Uncomment to enable:
 # long_silence_auto_stop_secs = 30
 
-# Model residency strategy: "tiered-idle-unload" (default), "always-resident", or "full-unload".
+# Model residency strategy:
+#   "tiered-idle-unload" (alias: "idle_unload", default) - Stage-1 streaming ASR stays warm; GPU models unload after idle timeout.
+#   "always-resident"    (alias: "always_resident")      - Keep GPU and streaming models resident until app exit.
+#   "full-unload"        (alias: "full_unload")          - Unload both GPU models and streaming ASR after idle timeout.
 memory_mode = "tiered-idle-unload"
 
-# Idle duration (seconds) before unloading GPU models from VRAM (default: 300 = 5 minutes).
+# Idle duration (seconds) before unloading models according to memory_mode (alias: idle_unload_secs; default: 300 = 5 minutes).
 gpu_idle_unload_secs = 300
 
 # Personal Vocabulary: domain terms and proper nouns preserved with exact spelling and casing.
@@ -147,9 +153,12 @@ personal_vocabulary = [
 ]
 
 [models]
-# Local model paths (no in-app model downloader).
+# Local model paths (relative paths resolve next to config.toml or the executable; no in-app downloader).
+# Stage-1 Streaming Zipformer directory (alias: streaming_asr_dir):
 streaming_zipformer_dir = "models/streaming-zipformer-bilingual-zh-en"
+# Stage-2 Radeon 780M Vulkan GPU Qwen3-ASR-0.6B GGUF model:
 second_pass_asr_model = "models/qwen3-asr-0.6b-q4_k.gguf"
+# Stage-3 Radeon 780M Vulkan GPU Qwen3-1.7B GGUF Revision model:
 revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
 "#
     }

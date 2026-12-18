@@ -358,10 +358,17 @@ pub enum TriggerMode {
 pub enum MemoryMode {
     /// Streaming ASR stays warm; GPU models unload after idle timeout (default).
     #[default]
+    #[serde(
+        alias = "idle_unload",
+        alias = "idle-unload",
+        alias = "tiered_idle_unload"
+    )]
     TieredIdleUnload,
     /// Keep all models resident indefinitely.
+    #[serde(alias = "always_resident")]
     AlwaysResident,
-    /// Unload all models after idle timeout.
+    /// Unload all models (GPU and streaming ASR) after idle timeout.
+    #[serde(alias = "full_unload")]
     FullUnload,
 }
 

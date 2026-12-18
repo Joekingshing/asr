@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "flowasr_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "FlowASR"
 path = "src/main.rs"
 
 [dependencies]
+flowasr-asr-stream.workspace = true
 flowasr-core.workspace = true
+flowasr-vulkan.workspace = true
 flowasr-win32.workspace = true

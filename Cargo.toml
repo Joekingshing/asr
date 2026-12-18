@@ -16,6 +16,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 flowasr-core = { path = "crates/flowasr-core" }
 flowasr-asr-stream = { path = "crates/flowasr-asr-stream" }
+flowasr-vulkan = { path = "crates/flowasr-vulkan" }
 flowasr-win32 = { path = "crates/flowasr-win32" }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
