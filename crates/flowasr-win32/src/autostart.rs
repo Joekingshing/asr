@@ -22,6 +22,7 @@ pub fn format_run_command(exe_path: &Path) -> String {
 #[cfg(windows)]
 pub mod win32_autostart {
     use super::{format_run_command, DEFAULT_VALUE_NAME, RUN_REGISTRY_SUBKEY};
+    use crate::win32_util::to_wide_null;
     use flowasr_core::traits::HostError;
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
@@ -59,6 +60,17 @@ pub mod win32_autostart {
         pub fn with_value_name(value_name: impl Into<String>) -> Self {
             Self {
                 subkey: RUN_REGISTRY_SUBKEY.to_string(),
+                value_name: value_name.into(),
+            }
+        }
+
+        /// Creates a registry helper targeting a custom HKCU subkey and value name (for error-path tests).
+        pub fn with_subkey_and_value(
+            subkey: impl Into<String>,
+            value_name: impl Into<String>,
+        ) -> Self {
+            Self {
+                subkey: subkey.into(),
                 value_name: value_name.into(),
             }
         }
@@ -255,9 +267,5 @@ pub mod win32_autostart {
                 }
             }
         }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 }

@@ -146,9 +146,7 @@ fn parses_qwen3_asr_hyperparams_and_dequantizes_q8_0_and_f16() {
     assert!((f32_out[2] - 3.25).abs() < 1e-4);
 }
 
-#[test]
-fn tokenizer_infers_qwen_special_tokens_when_token_type_metadata_is_absent() {
-    // Build a synthetic GGUF with tokenizer.ggml.tokens + merges, NO tokenizer.ggml.token_type
+fn build_gpt2_byte_tokens() -> Vec<String> {
     let mut bs: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
     let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
     let mut extra = 0u32;
@@ -163,7 +161,13 @@ fn tokenizer_infers_qwen_special_tokens_when_token_type_metadata_is_absent() {
     for (&b, &c) in bs.iter().zip(cs.iter()) {
         byte_to_char[b as usize] = char::from_u32(c).unwrap();
     }
-    let mut tokens: Vec<String> = byte_to_char.iter().map(char::to_string).collect();
+    byte_to_char.iter().map(char::to_string).collect()
+}
+
+#[test]
+fn tokenizer_infers_qwen_special_tokens_when_token_type_metadata_is_absent() {
+    // Build a synthetic GGUF with tokenizer.ggml.tokens + merges, NO tokenizer.ggml.token_type
+    let mut tokens = build_gpt2_byte_tokens();
     tokens.push("<|endoftext|>".into()); // 256
     tokens.push("<|im_start|>".into()); // 257
     tokens.push("<|im_end|>".into()); // 258
@@ -215,21 +219,7 @@ fn tokenizer_infers_qwen_special_tokens_when_token_type_metadata_is_absent() {
 #[test]
 fn builds_asr_prompt_with_personal_vocabulary_and_exact_audio_pad_splice_span() {
     // Reuse synthetic GGUF tokenizer with special tokens 256..=262
-    let mut bs: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
-    let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
-    let mut extra = 0u32;
-    for b in 0u8..=255 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + extra);
-            extra += 1;
-        }
-    }
-    let mut byte_to_char = ['\0'; 256];
-    for (&b, &c) in bs.iter().zip(cs.iter()) {
-        byte_to_char[b as usize] = char::from_u32(c).unwrap();
-    }
-    let mut tokens: Vec<String> = byte_to_char.iter().map(char::to_string).collect();
+    let mut tokens = build_gpt2_byte_tokens();
     let mut types = vec![1i32; 256];
     for s in [
         "<|endoftext|>",
@@ -253,17 +243,17 @@ fn builds_asr_prompt_with_personal_vocabulary_and_exact_audio_pad_splice_span() 
         asr_text: Some(262),
     };
 
-    let vocab = PersonalVocabulary::new(vec!["Rust".into(), "Typeless".into(), "ASR".into()]);
-    let ctx = build_asr_context(&vocab, None);
+    let vocab = PersonalVocabulary::new(["Rust", "Typeless", "ASR"]);
+    let ctx = build_asr_context(&vocab);
     assert!(ctx.contains("Rust"));
     assert!(ctx.contains("Typeless"));
     assert!(ctx.contains("ASR"));
 
-    let empty_ctx = build_asr_context(&PersonalVocabulary::new(vec![]), None);
+    let empty_ctx = build_asr_context(&PersonalVocabulary::new(Vec::<String>::new()));
     assert!(empty_ctx.is_empty());
 
     let (prompt_ids, pad_start) =
-        build_asr_prompt_tokens(&tok, 13, &vocab, None, None, special).expect("build prompt");
+        build_asr_prompt_tokens(&tok, 13, &vocab, None, special).expect("build prompt");
     assert_eq!(prompt_ids[0], special.im_start);
     assert_eq!(prompt_ids[pad_start - 1], special.audio_start);
     assert_eq!(
@@ -274,7 +264,7 @@ fn builds_asr_prompt_with_personal_vocabulary_and_exact_audio_pad_splice_span() 
 
     // Forced language appends `language Chinese<asr_text>` after assistant header
     let (forced_ids, _) =
-        build_asr_prompt_tokens(&tok, 5, &vocab, Some("Chinese"), None, special)
+        build_asr_prompt_tokens(&tok, 5, &vocab, Some("Chinese"), special)
             .expect("forced prompt");
     assert_eq!(*forced_ids.last().unwrap(), 262);
 }

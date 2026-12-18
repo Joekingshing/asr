@@ -123,7 +123,7 @@ impl GpuLifecycle for GatedGpuLifecycle {
 
 struct RecordingSecondPass {
     gpu: Arc<GatedGpuLifecycle>,
-    seen_draft_hints: Arc<Mutex<Vec<Option<String>>>>,
+    seen_live_stream_hints: Arc<Mutex<Vec<Option<String>>>>,
     output: Mutex<Result<String, String>>,
 }
 
@@ -132,17 +132,17 @@ impl SecondPassAsr for RecordingSecondPass {
         &self,
         _pcm_16k: &[f32],
         _vocab: &PersonalVocabulary,
-        draft_hint: Option<&str>,
+        live_stream_hint: Option<&str>,
     ) -> Result<String, InferenceError> {
         if !self.gpu.is_loaded() {
             return Err(InferenceError::ModelNotLoaded(
                 "Qwen3-ASR-0.6B is unloaded".to_string(),
             ));
         }
-        self.seen_draft_hints
+        self.seen_live_stream_hints
             .lock()
             .unwrap()
-            .push(draft_hint.map(str::to_string));
+            .push(live_stream_hint.map(str::to_string));
         match &*self.output.lock().unwrap() {
             Ok(text) => Ok(text.clone()),
             Err(msg) => Err(InferenceError::Execution(msg.clone())),
@@ -154,11 +154,16 @@ struct RecordingRevision {
     gpu: Arc<GatedGpuLifecycle>,
     warm_calls: Arc<AtomicUsize>,
     seen_inputs: Arc<Mutex<Vec<String>>>,
+    seen_shift_enter: Arc<Mutex<Vec<bool>>>,
     output: Mutex<Result<RevisionOutput, String>>,
 }
 
 impl RevisionEngine for RecordingRevision {
-    fn warm_system_prompt(&self, _vocab: &PersonalVocabulary) -> Result<(), InferenceError> {
+    fn warm_system_prompt(
+        &self,
+        _vocab: &PersonalVocabulary,
+        _shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
         if !self.gpu.is_loaded() {
             return Err(InferenceError::ModelNotLoaded(
                 "Qwen3-1.7B is unloaded".to_string(),
@@ -172,6 +177,7 @@ impl RevisionEngine for RecordingRevision {
         &self,
         raw_transcript: &str,
         _vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
     ) -> Result<RevisionOutput, InferenceError> {
         if !self.gpu.is_loaded() {
             return Err(InferenceError::ModelNotLoaded(
@@ -182,6 +188,10 @@ impl RevisionEngine for RecordingRevision {
             .lock()
             .unwrap()
             .push(raw_transcript.to_string());
+        self.seen_shift_enter
+            .lock()
+            .unwrap()
+            .push(shift_enter_newlines);
         match &*self.output.lock().unwrap() {
             Ok(out) => Ok(out.clone()),
             Err(msg) => Err(InferenceError::Execution(msg.clone())),
@@ -256,10 +266,11 @@ impl InferenceBackend for TestPipelineBackend {
 }
 
 #[test]
-fn full_three_stage_pipeline_passes_draft_hint_and_applies_minimal_diff_revision() {
+fn full_three_stage_pipeline_passes_live_stream_hint_and_applies_minimal_diff_revision() {
     let gpu = Arc::new(GatedGpuLifecycle::new(true, 2_100_000_000));
     let seen_hints = Arc::new(Mutex::new(Vec::new()));
     let seen_rev_inputs = Arc::new(Mutex::new(Vec::new()));
+    let seen_shift_enter = Arc::new(Mutex::new(Vec::new()));
     let warm_calls = Arc::new(AtomicUsize::new(0));
 
     let backend = Arc::new(TestPipelineBackend {
@@ -267,7 +278,7 @@ fn full_three_stage_pipeline_passes_draft_hint_and_applies_minimal_diff_revision
         gpu: Arc::clone(&gpu),
         second_pass: Some(RecordingSecondPass {
             gpu: Arc::clone(&gpu),
-            seen_draft_hints: Arc::clone(&seen_hints),
+            seen_live_stream_hints: Arc::clone(&seen_hints),
             output: Mutex::new(Ok(
                 "我想用 Rust 写一个类似 Typeless 的本地 ASR 工具，响应速度要在一秒以内。"
                     .to_string(),
@@ -277,6 +288,7 @@ fn full_three_stage_pipeline_passes_draft_hint_and_applies_minimal_diff_revision
             gpu: Arc::clone(&gpu),
             warm_calls: Arc::clone(&warm_calls),
             seen_inputs: Arc::clone(&seen_rev_inputs),
+            seen_shift_enter: Arc::clone(&seen_shift_enter),
             output: Mutex::new(Ok(RevisionOutput::Text(
                 "我想用 rust 写一个类似 typeless 的本地 asr 工具，响应速度要在一秒以内。"
                     .to_string(),
@@ -285,15 +297,16 @@ fn full_three_stage_pipeline_passes_draft_hint_and_applies_minimal_diff_revision
         warnings: Vec::new(),
     });
 
-    let live_draft = "我想用 REST写一个类似 TYPLACE的本地 ASR工具响应速度要在一秒以内";
+    let live_stream_text = "我想用 REST写一个类似 TYPLACE的本地 ASR工具响应速度要在一秒以内";
     backend.streaming.inner.enqueue_update(StreamingUpdate {
-        live_stream_delta: live_draft.to_string(),
+        live_stream_delta: live_stream_text.to_string(),
         completed_segment: Some(Segment {
             index: 0,
             audio_pcm_16k: vec![0.15; 3200],
-            live_stream_text: live_draft.to_string(),
+            live_stream_text: live_stream_text.to_string(),
         }),
         audio_level: 0.6,
+        ..StreamingUpdate::default()
     });
 
     let host = Arc::new(FakeDesktopHost::new());
@@ -312,7 +325,7 @@ fn full_three_stage_pipeline_passes_draft_hint_and_applies_minimal_diff_revision
     controller.pump_audio().expect("pump full 3-stage segment");
 
     let expected = "我想用 Rust 写一个类似 Typeless 的本地 ASR 工具，响应速度要在一秒以内。";
-    let expected_diff = plan_minimal_diff(live_draft, expected);
+    let expected_diff = plan_minimal_diff(live_stream_text, expected);
 
     let input = host.input_box_snapshot();
     assert_eq!(input.text(), expected);
@@ -320,13 +333,14 @@ fn full_three_stage_pipeline_passes_draft_hint_and_applies_minimal_diff_revision
     assert_eq!(input.backspace_count(), expected_diff.backspaces);
     assert_eq!(
         *seen_hints.lock().unwrap(),
-        vec![Some(live_draft.to_string())],
-        "Stage-2 SecondPassAsr must receive Stage-1 live text as draft_hint"
+        vec![Some(live_stream_text.to_string())],
+        "Stage-2 SecondPassAsr must receive Stage-1 Live Stream text as live_stream_hint"
     );
     assert_eq!(
         *seen_rev_inputs.lock().unwrap(),
         vec!["我想用 Rust 写一个类似 Typeless 的本地 ASR 工具，响应速度要在一秒以内。".to_string()]
     );
+    assert_eq!(*seen_shift_enter.lock().unwrap(), vec![false]);
 }
 
 #[test]
@@ -341,7 +355,7 @@ fn tiered_idle_unload_reclaims_gpu_and_trigger_hotkey_hot_reloads_in_parallel_wi
         gpu: Arc::clone(&gpu),
         second_pass: Some(RecordingSecondPass {
             gpu: Arc::clone(&gpu),
-            seen_draft_hints: Arc::clone(&seen_hints),
+            seen_live_stream_hints: Arc::clone(&seen_hints),
             output: Mutex::new(Ok(
                 "把这个按钮改成蓝色，点击弹出一个确认框。不对，改成绿色吧。".to_string(),
             )),
@@ -350,6 +364,7 @@ fn tiered_idle_unload_reclaims_gpu_and_trigger_hotkey_hot_reloads_in_parallel_wi
             gpu: Arc::clone(&gpu),
             warm_calls: Arc::clone(&warm_calls),
             seen_inputs: Arc::clone(&seen_rev_inputs),
+            seen_shift_enter: Arc::new(Mutex::new(Vec::new())),
             output: Mutex::new(Ok(RevisionOutput::Text(
                 "把这个按钮改成绿色，点击弹出一个确认框。".to_string(),
             ))),
@@ -361,6 +376,7 @@ fn tiered_idle_unload_reclaims_gpu_and_trigger_hotkey_hot_reloads_in_parallel_wi
         live_stream_delta: "把这个按钮改成蓝色".to_string(),
         completed_segment: None,
         audio_level: 0.5,
+        ..StreamingUpdate::default()
     });
     backend.streaming.inner.enqueue_update(StreamingUpdate {
         live_stream_delta: "，点击弹出一个确认框，不对，改成绿色吧".to_string(),
@@ -370,6 +386,7 @@ fn tiered_idle_unload_reclaims_gpu_and_trigger_hotkey_hot_reloads_in_parallel_wi
             live_stream_text: "把这个按钮改成蓝色，点击弹出一个确认框，不对，改成绿色吧".to_string(),
         }),
         audio_level: 0.0,
+        ..StreamingUpdate::default()
     });
 
     let host = Arc::new(FakeDesktopHost::new());
@@ -472,6 +489,7 @@ fn memory_modes_always_resident_never_unloads_and_full_unload_reclaims_and_reloa
                 gpu: Arc::clone(&gpu),
                 warm_calls: Arc::new(AtomicUsize::new(0)),
                 seen_inputs: Arc::new(Mutex::new(Vec::new())),
+                seen_shift_enter: Arc::new(Mutex::new(Vec::new())),
                 output: Mutex::new(Ok(RevisionOutput::Text("ok".to_string()))),
             }),
             warnings: Vec::new(),
@@ -515,6 +533,7 @@ fn memory_modes_always_resident_never_unloads_and_full_unload_reclaims_and_reloa
                 gpu: Arc::clone(&gpu),
                 warm_calls: Arc::new(AtomicUsize::new(0)),
                 seen_inputs: Arc::new(Mutex::new(Vec::new())),
+                seen_shift_enter: Arc::new(Mutex::new(Vec::new())),
                 output: Mutex::new(Ok(RevisionOutput::Text("重新加载成功。".to_string()))),
             }),
             warnings: Vec::new(),
@@ -527,6 +546,7 @@ fn memory_modes_always_resident_never_unloads_and_full_unload_reclaims_and_reloa
                 live_stream_text: "重新加载成功".to_string(),
             }),
             audio_level: 0.4,
+            ..StreamingUpdate::default()
         });
 
         let host = Arc::new(FakeDesktopHost::new());
@@ -574,6 +594,7 @@ fn esc_during_hot_reload_and_mid_revision_safety_guard_abort_never_duplicate_or_
             gpu: Arc::clone(&gpu),
             warm_calls: Arc::new(AtomicUsize::new(0)),
             seen_inputs: Arc::new(Mutex::new(Vec::new())),
+            seen_shift_enter: Arc::new(Mutex::new(Vec::new())),
             output: Mutex::new(Ok(RevisionOutput::Text(
                 "把这个按钮改成绿色，点击弹出一个确认框。".to_string(),
             ))),
@@ -588,6 +609,7 @@ fn esc_during_hot_reload_and_mid_revision_safety_guard_abort_never_duplicate_or_
             live_stream_text: "把这个按钮改成蓝色，点击弹出一个确认框".to_string(),
         }),
         audio_level: 0.4,
+        ..StreamingUpdate::default()
     });
 
     let host = Arc::new(FakeDesktopHost::new());
@@ -664,13 +686,14 @@ fn graceful_fallback_keeps_live_stream_working_and_notifies_tray_on_missing_or_f
             gpu: Arc::clone(&gpu),
             second_pass: Some(RecordingSecondPass {
                 gpu: Arc::clone(&gpu),
-                seen_draft_hints: Arc::new(Mutex::new(Vec::new())),
+                seen_live_stream_hints: Arc::new(Mutex::new(Vec::new())),
                 output: Mutex::new(Ok("unused".to_string())),
             }),
             revision: Some(RecordingRevision {
                 gpu: Arc::clone(&gpu),
                 warm_calls: Arc::new(AtomicUsize::new(0)),
                 seen_inputs: Arc::new(Mutex::new(Vec::new())),
+                seen_shift_enter: Arc::new(Mutex::new(Vec::new())),
                 output: Mutex::new(Ok(RevisionOutput::Text("unused".to_string()))),
             }),
             warnings: vec![
@@ -686,6 +709,7 @@ fn graceful_fallback_keeps_live_stream_working_and_notifies_tray_on_missing_or_f
                 live_stream_text: "仅流式降级输出".to_string(),
             }),
             audio_level: 0.4,
+            ..StreamingUpdate::default()
         });
 
         let host = Arc::new(FakeDesktopHost::new());

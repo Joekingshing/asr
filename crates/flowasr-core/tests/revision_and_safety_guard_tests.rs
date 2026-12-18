@@ -211,7 +211,11 @@ impl<F> RevisionEngine for FnRevisionEngine<F>
 where
     F: Fn(&str) -> RevisionOutput + Send + Sync,
 {
-    fn warm_system_prompt(&self, _vocab: &PersonalVocabulary) -> Result<(), InferenceError> {
+    fn warm_system_prompt(
+        &self,
+        _vocab: &PersonalVocabulary,
+        _shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
         Ok(())
     }
 
@@ -219,6 +223,7 @@ where
         &self,
         raw_transcript: &str,
         _vocab: &PersonalVocabulary,
+        _shift_enter_newlines: bool,
     ) -> Result<RevisionOutput, InferenceError> {
         self.inputs
             .lock()
@@ -237,7 +242,7 @@ impl SecondPassAsr for StaticSecondPassAsr {
         &self,
         _pcm_16k: &[f32],
         _vocab: &PersonalVocabulary,
-        _draft_hint: Option<&str>,
+        _live_stream_hint: Option<&str>,
     ) -> Result<String, InferenceError> {
         Ok(self.transcript.clone())
     }
@@ -277,6 +282,7 @@ fn segment_revision_applies_minimal_diff_backspaces_personal_vocab_and_single_li
             live_stream_text: live_text.to_string(),
         }),
         audio_level: 0.4,
+        ..StreamingUpdate::default()
     });
 
     let mut controller =
@@ -351,7 +357,7 @@ fn revision_respects_shift_enter_newlines_config_and_never_emits_bare_enter() {
 }
 
 #[test]
-fn cross_segment_self_correction_rewrites_earlier_segment_and_strips_correction_clause() {
+fn cross_segment_self_correction_revises_earlier_segment_and_strips_correction_segment() {
     let config = AppConfig {
         typing_pace_ms: 0,
         shift_enter_newlines: false,
@@ -373,7 +379,7 @@ fn cross_segment_self_correction_rewrites_earlier_segment_and_strips_correction_
         },
     )));
 
-    // Segment 1: initial dictated clause followed by a ~0.8 s pause.
+    // Segment 1: initial dictated Segment followed by a ~0.8 s pause.
     backend.streaming_factory().enqueue_update(StreamingUpdate {
         live_stream_delta: "把这个按钮改成蓝色，点击弹出一个确认框".to_string(),
         completed_segment: Some(Segment {
@@ -382,12 +388,14 @@ fn cross_segment_self_correction_rewrites_earlier_segment_and_strips_correction_
             live_stream_text: "把这个按钮改成蓝色，点击弹出一个确认框".to_string(),
         }),
         audio_level: 0.5,
+        ..StreamingUpdate::default()
     });
     // Segment 2 (same Dictation Session): spoken Self-Correction overriding "蓝色" -> "绿色".
     backend.streaming_factory().enqueue_update(StreamingUpdate {
         live_stream_delta: "不对，改成绿色吧".to_string(),
         completed_segment: None,
         audio_level: 0.4,
+        ..StreamingUpdate::default()
     });
     backend.streaming_factory().set_flush_segment(Some(Segment {
         index: 1,
@@ -478,6 +486,7 @@ fn clear_sentinel_and_fallback_self_correction_clear_only_current_session_inject
                 live_stream_text: "明天下午三点开会".to_string(),
             }),
             audio_level: 0.4,
+            ..StreamingUpdate::default()
         });
         backend.streaming_factory().enqueue_update(StreamingUpdate {
             live_stream_delta: "算了全删掉不要了".to_string(),
@@ -487,6 +496,7 @@ fn clear_sentinel_and_fallback_self_correction_clear_only_current_session_inject
                 live_stream_text: "算了全删掉不要了".to_string(),
             }),
             audio_level: 0.4,
+            ..StreamingUpdate::default()
         });
         backend.streaming_factory().enqueue_update(StreamingUpdate {
             live_stream_delta: "重新开始".to_string(),
@@ -496,6 +506,7 @@ fn clear_sentinel_and_fallback_self_correction_clear_only_current_session_inject
                 live_stream_text: "重新开始".to_string(),
             }),
             audio_level: 0.4,
+            ..StreamingUpdate::default()
         });
 
         let mut controller =
@@ -587,6 +598,7 @@ fn safety_guard_cancels_queued_revision_for_all_three_triggers_and_protects_user
                 live_stream_delta: "把这个按钮改成蓝色".to_string(),
                 completed_segment: None,
                 audio_level: 0.4,
+                ..StreamingUpdate::default()
             });
             backend.streaming_factory().enqueue_update(StreamingUpdate {
                 live_stream_delta: String::new(),
@@ -596,6 +608,7 @@ fn safety_guard_cancels_queued_revision_for_all_three_triggers_and_protects_user
                     live_stream_text: "把这个按钮改成蓝色".to_string(),
                 }),
                 audio_level: 0.0,
+                ..StreamingUpdate::default()
             });
 
             let mut controller =
@@ -697,6 +710,7 @@ fn safety_guard_aborts_mid_backspace_batch_for_all_triggers_and_keeps_injected_b
             live_stream_delta: "把这个按钮改成蓝色，点击弹出一个确认框".to_string(),
             completed_segment: None,
             audio_level: 0.4,
+            ..StreamingUpdate::default()
         });
         backend.streaming_factory().enqueue_update(StreamingUpdate {
             live_stream_delta: String::new(),
@@ -706,6 +720,7 @@ fn safety_guard_aborts_mid_backspace_batch_for_all_triggers_and_keeps_injected_b
                 live_stream_text: "把这个按钮改成蓝色，点击弹出一个确认框".to_string(),
             }),
             audio_level: 0.0,
+            ..StreamingUpdate::default()
         });
 
         let mut controller =
@@ -767,6 +782,7 @@ fn synthetic_magic_loopback_never_trips_safety_guard_and_new_session_rearms_clea
             live_stream_text: "你好 rust".to_string(),
         }),
         audio_level: 0.4,
+        ..StreamingUpdate::default()
     });
 
     let mut controller =

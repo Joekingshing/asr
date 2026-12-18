@@ -125,7 +125,10 @@ fn injector_backspaces_and_safety_guard_cancellation_stop_immediately() {
             Ok(())
         },
     );
-    assert!(matches!(res, Err(HostError::AbortedBySafetyGuard)));
+    assert!(matches!(
+        res,
+        Err(HostError::AbortedBySafetyGuard { completed: 2 })
+    ));
     assert_eq!(emitted, 2);
 }
 
@@ -283,8 +286,8 @@ fn autostart_formats_properly_quoted_executable_command() {
         r#""C:\Program Files\FlowASR\FlowASR.exe""#
     );
     assert_eq!(
-        format_run_command(Path::new(r"\\?\C:\Users\joe\FlowASR.exe")),
-        r#""C:\Users\joe\FlowASR.exe""#
+        format_run_command(Path::new(r"\\?\C:\Users\example\FlowASR.exe")),
+        r#""C:\Users\example\FlowASR.exe""#
     );
     assert_eq!(
         format_run_command(Path::new(r"D:\Tools\FlowASR.exe")),
@@ -915,7 +918,7 @@ fn safety_guard_state_handles_mouse_wheel_foreground_change_loopback_and_mid_bac
     // Simulate foreground focus change mid-backspace-batch after 2 of 6 Backspaces!
     let batches = plan_backspace_batches(6);
     let mut delivered = 0usize;
-    let res = PacedInjector::dispatch_batches_with_progress(
+    let res = PacedInjector::dispatch_batches(
         &batches,
         Duration::ZERO,
         state.cancel_flag(),
@@ -933,7 +936,10 @@ fn safety_guard_state_handles_mouse_wheel_foreground_change_loopback_and_mid_bac
             Ok(())
         },
     );
-    assert!(matches!(res, Err((2, HostError::AbortedBySafetyGuard))));
+    assert!(matches!(
+        res,
+        Err(HostError::AbortedBySafetyGuard { completed: 2 })
+    ));
     assert_eq!(delivered, 2);
     assert!(state.is_cancelled());
 }
@@ -1106,12 +1112,16 @@ fn win32_safety_guard_hooks_install_and_immediately_abort_paced_backspaces_and_t
         .evaluate_mouse_event(WM_LBUTTONDOWN_MSG, 0)
         .is_some());
     let bs_res = host.send_backspaces_paced(5, Duration::from_millis(5));
-    assert!(matches!(bs_res, Err(HostError::AbortedBySafetyGuard)));
-    assert_eq!(host.last_aborted_operation_progress(), Some(0));
+    assert!(matches!(
+        bs_res,
+        Err(HostError::AbortedBySafetyGuard { completed: 0 })
+    ));
 
     let text_res = host.inject_text_paced("abc", Duration::from_millis(5), false);
-    assert!(matches!(text_res, Err(HostError::AbortedBySafetyGuard)));
-    assert_eq!(host.last_aborted_operation_progress(), Some(0));
+    assert!(matches!(
+        text_res,
+        Err(HostError::AbortedBySafetyGuard { completed: 0 })
+    ));
 
     // Re-arming for a fresh session resets cancel latch cleanly.
     host.set_safety_guard_active(true)
@@ -1120,6 +1130,280 @@ fn win32_safety_guard_hooks_install_and_immediately_abort_paced_backspaces_and_t
     host.set_safety_guard_active(false)
         .expect("disarm safety guard");
     assert!(!host.safety_guard_state().is_active());
+
+    host.request_tray_shutdown();
+    tray.run_message_loop();
+    drop(host);
+}
+
+#[test]
+fn c5_settings_hotkey_capture_swallows_held_key_autorepeat_and_keeps_trigger_held_clean() {
+    use flowasr_core::domain::{HookDecision, TriggerHotkey, TriggerKey};
+    use flowasr_win32::hotkey::{HookInputProcessor, HookProcessResult};
+
+    let initial = TriggerHotkey::right_alt();
+    let new_hotkey = TriggerHotkey::single(TriggerKey::F8);
+    let mut proc = HookInputProcessor::from_hotkey(&initial);
+
+    // 1. Settings starts capturing (capture_hwnd = 0x1234) and user presses & holds F8.
+    let cap = proc.process_key(
+        TriggerKey::F8.vk_code(),
+        true,
+        0,
+        0x1234,
+        initial.encode_atomic(),
+        false,
+        false,
+        100,
+    );
+    assert_eq!(
+        cap,
+        HookProcessResult::CapturedForSettings {
+            capture_hwnd: 0x1234,
+            vk: TriggerKey::F8.vk_code(),
+        }
+    );
+
+    // 2. Settings clears capture_hwnd and hot-reloads trigger hotkey to F8 while user is STILL holding F8.
+    //    OS fires auto-repeat WM_KEYDOWN events -> MUST be swallowed before policy.evaluate!
+    for ts in [600u64, 650, 700] {
+        let rep = proc.process_key(
+            TriggerKey::F8.vk_code(),
+            true,
+            0,
+            0,
+            new_hotkey.encode_atomic(),
+            false,
+            false,
+            ts,
+        );
+        assert_eq!(
+            rep,
+            HookProcessResult::Suppress,
+            "held-key auto-repeat during capture must be suppressed without starting a session"
+        );
+    }
+
+    // 3. User finally releases F8 -> matching WM_KEYUP is swallowed cleanly.
+    let up = proc.process_key(
+        TriggerKey::F8.vk_code(),
+        false,
+        0,
+        0,
+        new_hotkey.encode_atomic(),
+        false,
+        false,
+        750,
+    );
+    assert_eq!(up, HookProcessResult::Suppress);
+
+    // 4. Next real press of F8 MUST report is_repeat: false (trigger_held was NOT left stuck true!).
+    let next_down = proc.process_key(
+        TriggerKey::F8.vk_code(),
+        true,
+        0,
+        0,
+        new_hotkey.encode_atomic(),
+        false,
+        false,
+        1000,
+    );
+    assert_eq!(
+        next_down,
+        HookProcessResult::Policy(HookDecision {
+            suppress_os_key: true,
+            event: Some(HostEvent::TriggerHotkeyDown {
+                is_repeat: false,
+                timestamp_ms: 1000,
+            }),
+        })
+    );
+}
+
+#[test]
+fn c9_hook_input_processor_enforces_modifier_combo_hotkeys_atomically() {
+    use flowasr_core::domain::{HookDecision, TriggerHotkey, TriggerKey};
+    use flowasr_win32::hotkey::{HookInputProcessor, HookProcessResult};
+    use std::str::FromStr;
+
+    let combo = TriggerHotkey::from_str("Left Ctrl+F8").expect("parse combo");
+    let encoded = combo.encode_atomic();
+    let mut proc = HookInputProcessor::new(encoded);
+
+    // Bare F8 passes through without suppression.
+    assert_eq!(
+        proc.process_key(TriggerKey::F8.vk_code(), true, 0, 0, encoded, false, false, 10),
+        HookProcessResult::Policy(HookDecision {
+            suppress_os_key: false,
+            event: None,
+        })
+    );
+    assert_eq!(
+        proc.process_key(TriggerKey::F8.vk_code(), false, 0, 0, encoded, false, false, 20),
+        HookProcessResult::Policy(HookDecision {
+            suppress_os_key: false,
+            event: None,
+        })
+    );
+
+    // Holding Left Ctrl + pressing F8 suppresses F8 and emits TriggerHotkeyDown.
+    assert_eq!(
+        proc.process_key(
+            TriggerKey::LeftCtrl.vk_code(),
+            true,
+            0,
+            0,
+            encoded,
+            false,
+            false,
+            100
+        ),
+        HookProcessResult::Policy(HookDecision {
+            suppress_os_key: false,
+            event: None,
+        })
+    );
+    assert_eq!(
+        proc.process_key(TriggerKey::F8.vk_code(), true, 0, 0, encoded, false, false, 110),
+        HookProcessResult::Policy(HookDecision {
+            suppress_os_key: true,
+            event: Some(HostEvent::TriggerHotkeyDown {
+                is_repeat: false,
+                timestamp_ms: 110,
+            }),
+        })
+    );
+}
+
+#[test]
+fn c6_tray_notification_queue_preserves_back_to_back_notifications_in_fifo_order() {
+    use flowasr_win32::tray::TrayNotificationQueue;
+
+    let mut queue = TrayNotificationQueue::new();
+    queue.push("FlowASR", "Missing Stage-1 Zipformer");
+    queue.push("FlowASR", "Missing Stage-2 Qwen3-ASR-0.6B");
+    queue.push("FlowASR", "Missing Stage-3 Qwen3-1.7B");
+
+    assert_eq!(queue.len(), 3);
+    assert_eq!(
+        queue.pop_front(),
+        Some(("FlowASR".to_string(), "Missing Stage-1 Zipformer".to_string()))
+    );
+    assert_eq!(
+        queue.pop_front(),
+        Some(("FlowASR".to_string(), "Missing Stage-2 Qwen3-ASR-0.6B".to_string()))
+    );
+    assert_eq!(
+        queue.pop_front(),
+        Some(("FlowASR".to_string(), "Missing Stage-3 Qwen3-1.7B".to_string()))
+    );
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn c11_wasapi_endpoint_filter_ignores_playback_devices_and_matches_active_capture_id() {
+    use flowasr_win32::audio::should_reopen_for_device_event;
+
+    let active_mic = "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}";
+    let speakers = "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+    let other_mic = "{0.0.1.00000000}.{99999999-8888-7777-6666-555555555555}";
+
+    assert!(should_reopen_for_device_event(Some(active_mic), Some(active_mic)));
+    assert!(should_reopen_for_device_event(
+        Some(active_mic),
+        Some(&active_mic.to_ascii_uppercase())
+    ));
+    assert!(
+        !should_reopen_for_device_event(Some(active_mic), Some(speakers)),
+        "playback endpoint changes must NOT churn the microphone"
+    );
+    assert!(
+        !should_reopen_for_device_event(Some(active_mic), Some(other_mic)),
+        "unrelated secondary capture device changes must NOT churn the active microphone"
+    );
+    assert!(!should_reopen_for_device_event(Some(active_mic), None));
+
+    // Fallback when active capture ID is unknown: only capture prefix `{0.0.1.*` triggers reopen.
+    assert!(should_reopen_for_device_event(None, Some(active_mic)));
+    assert!(!should_reopen_for_device_event(None, Some(speakers)));
+}
+
+#[cfg(windows)]
+#[test]
+fn c3_win32_high_res_pacer_sleeps_10x6ms_well_under_120ms() {
+    use std::time::Instant;
+
+    // 11 batches -> 10 inter-batch 6 ms sleeps = 60 ms nominal.
+    // Without CREATE_WAITABLE_TIMER_HIGH_RESOLUTION / timeBeginPeriod(1), Windows 11's default
+    // 15.625 ms tick stretches 10 x 6 ms to ~156 ms (> 120 ms)!
+    let batches = plan_text_batches("0123456789A", false);
+    assert_eq!(batches.len(), 11);
+
+    let cancel = AtomicBool::new(false);
+    let mut sent = 0usize;
+    let t0 = Instant::now();
+    let count = PacedInjector::dispatch_batches(
+        &batches,
+        Duration::from_millis(6),
+        &cancel,
+        |_| {
+            sent += 1;
+            Ok(())
+        },
+    )
+    .expect("11 paced batches succeed");
+    let elapsed = t0.elapsed();
+
+    assert_eq!(count, 11);
+    assert_eq!(sent, 11);
+    println!("C3 high-res pacing 10 x 6 ms elapsed: {:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    assert!(
+        elapsed >= Duration::from_millis(45),
+        "pacer must actually sleep between batches, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(120),
+        "Windows high-res pacing for 10 x 6 ms must finish well under 120 ms (avoiding 15.6 ms tick quantization), got {elapsed:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn c7_and_c12_win32_desktop_host_cancel_flag_and_autostart_error_revert() {
+    use flowasr_core::domain::TriggerHotkey;
+    use flowasr_core::traits::DesktopHost;
+    use flowasr_win32::autostart::win32_autostart::AutoStartRegistry;
+    use flowasr_win32::Win32DesktopHost;
+
+    // An overlong (>255 chars) single registry key component makes RegCreateKeyExW return an error
+    // deterministically without touching any real Windows Run entry.
+    let invalid_subkey = format!("Software\\{}", "x".repeat(300));
+    let failing_reg = AutoStartRegistry::with_subkey_and_value(invalid_subkey, "FlowASR_Fail");
+
+    let (host, _event_rx, tray) =
+        Win32DesktopHost::start_with_autostart(TriggerHotkey::right_alt(), failing_reg)
+            .expect("start Win32DesktopHost");
+
+    // C7: Lock-free session_cancelled flag trips immediately and clears on session start.
+    host.set_session_active(true);
+    assert!(!host.is_session_cancelled());
+    host.hook_shared_state()
+        .session_cancelled
+        .store(true, Ordering::Release);
+    assert!(host.is_session_cancelled());
+    host.set_session_active(true);
+    assert!(!host.is_session_cancelled());
+
+    // C12: Failed registry write reverts auto-start sync across tray and open Settings window.
+    host.show_settings_window(&TriggerHotkey::right_alt(), false);
+    assert!(
+        host.set_auto_start(true).is_err(),
+        "invalid registry subkey must fail set_auto_start"
+    );
+    assert!(
+        !host.is_tray_auto_start_checked(),
+        "tray auto-start state must stay reverted to false on registry write failure"
+    );
 
     host.request_tray_shutdown();
     tray.run_message_loop();

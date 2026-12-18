@@ -166,14 +166,7 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
     /// Loads `config.toml` from `path`, or creates a commented default file if absent.
     pub fn load_or_create(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
-                }
-            }
+            ensure_parent_dir(path)?;
             fs::write(path, Self::default_commented_toml()).map_err(|source| {
                 ConfigError::Write {
                     path: path.to_path_buf(),
@@ -195,14 +188,7 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
 
     /// Saves the current configuration to `path`.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            }
-        }
+        ensure_parent_dir(path)?;
         let body = toml::to_string_pretty(self)?;
         fs::write(path, body).map_err(|source| ConfigError::Write {
             path: path.to_path_buf(),
@@ -217,14 +203,7 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
         path: &Path,
         hotkey: &TriggerHotkey,
     ) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            }
-        }
+        ensure_parent_dir(path)?;
 
         let existing = if path.exists() {
             fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -266,6 +245,18 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
         }
         PathBuf::from("config.toml")
     }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn escape_toml_basic_string(value: &str) -> String {

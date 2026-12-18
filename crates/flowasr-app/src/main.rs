@@ -146,11 +146,26 @@ fn run_windows_app(config: AppConfig, config_path: PathBuf) -> Result<(), String
                 }
             };
 
+            let notify_if_unreported =
+                |controller: &mut DictationController, err: &dyn std::fmt::Display| {
+                    if !controller.take_last_error_notified() {
+                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                    }
+                };
+
             while !controller.is_quit_requested() {
-                match event_rx.recv_timeout(Duration::from_millis(20)) {
+                // Use a tighter 5 ms poll timeout during active Dictation Sessions so Live Stream
+                // frames are pumped promptly without adding 20–31 ms event-loop jitter.
+                let poll_timeout = if controller.phase() == SessionPhase::Listening {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(20)
+                };
+
+                match event_rx.recv_timeout(poll_timeout) {
                     Ok(ev) => {
                         if let Err(err) = controller.handle_event(ev) {
-                            host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                            notify_if_unreported(&mut controller, &err);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -159,13 +174,13 @@ fn run_windows_app(config: AppConfig, config_path: PathBuf) -> Result<(), String
 
                 while let Ok(ev) = event_rx.try_recv() {
                     if let Err(err) = controller.handle_event(ev) {
-                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                        notify_if_unreported(&mut controller, &err);
                     }
                 }
 
                 if controller.phase() == SessionPhase::Listening {
                     if let Err(err) = controller.pump_audio() {
-                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                        notify_if_unreported(&mut controller, &err);
                     }
                 } else if let Err(err) = controller.tick_idle_lifecycle() {
                     host_for_worker.notify_tray("FlowASR Memory", &err.to_string());

@@ -130,7 +130,9 @@ void main() {
             for (uint r = a_row_base; r < 16u; r += 4u) {
                 uint gm = m0 + r;
                 uint s_off = r * S_STRIDE + a_col4 * 4u;
-                vec4 v = (gm < pc.M) ? x4[gm * k4 + k_base4] : vec4(0.0);
+                vec4 v = (gm < pc.M)
+                    ? clamp(x4[gm * k4 + k_base4], vec4(-65500.0), vec4(65500.0))
+                    : vec4(0.0);
                 sA[s_off + 0u] = float16_t(v.x);
                 sA[s_off + 1u] = float16_t(v.y);
                 sA[s_off + 2u] = float16_t(v.z);
@@ -140,7 +142,9 @@ void main() {
                 for (uint r = 16u + a_row_base; r < 32u; r += 4u) {
                     uint gm = m0 + r;
                     uint s_off = r * S_STRIDE + a_col4 * 4u;
-                    vec4 v = (gm < pc.M) ? x4[gm * k4 + k_base4] : vec4(0.0);
+                    vec4 v = (gm < pc.M)
+                        ? clamp(x4[gm * k4 + k_base4], vec4(-65500.0), vec4(65500.0))
+                        : vec4(0.0);
                     sA[s_off + 0u] = float16_t(v.x);
                     sA[s_off + 1u] = float16_t(v.y);
                     sA[s_off + 2u] = float16_t(v.z);

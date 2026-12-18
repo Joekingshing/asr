@@ -83,11 +83,17 @@ fn local_pipeline_backend_emits_clear_tray_notifications_and_never_crashes_when_
         "missing Stage-3 Revision notification must explain Live Stream degradation and config.toml: {notifications:?}"
     );
 
-    // Pressing Trigger Hotkey while Zipformer is absent returns an error gracefully without wedging state.
+    // Pressing Trigger Hotkey while Zipformer is absent returns an error gracefully without wedging state,
+    // and marks `take_last_error_notified` so `main.rs` won't overwrite the actionable notification (C6).
     host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
     host.release_physical_key(TriggerKey::RightAlt.vk_code(), 30);
     assert!(controller.drain_events(&host).is_err());
     assert_eq!(controller.phase(), SessionPhase::Idle);
+    assert!(
+        controller.take_last_error_notified(),
+        "start_session failure must mark its actionable tray notification as already delivered"
+    );
+    assert!(!controller.take_last_error_notified());
 
     let _ = fs::remove_dir_all(&dir);
 }

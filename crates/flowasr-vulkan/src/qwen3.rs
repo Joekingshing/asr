@@ -4,6 +4,9 @@ use std::time::Instant;
 use ash::vk;
 
 use crate::gguf::{GgmlType, GgufFile, Qwen3HyperParams};
+use crate::gpu_common::{
+    as_bytes, decode_tok_per_sec, upload_f32_vector, upload_matrix, WeightMatrix,
+};
 use crate::kv_cache::KvCache;
 use crate::speculative::{
     run_speculative_greedy, SpeculativeConfig, SpeculativeStats, SpeculativeTarget,
@@ -19,13 +22,6 @@ const MAX_PREFILL_BATCH: usize = 64;
 pub const MAX_VERIFY_BATCH: usize = 16;
 const MATMUL_ROW_STRIDE: u32 = 32768;
 const MATMUL_TILE_M: u32 = 8;
-
-/// Push constant helper converting plain `#[repr(C)]` structs to raw bytes.
-fn as_bytes<T: Copy>(val: &T) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts((val as *const T) as *const u8, std::mem::size_of::<T>())
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -114,13 +110,6 @@ enum OutputMode {
     None,
     LastToken,
     AllTokens,
-}
-
-struct WeightMatrix {
-    buffer: GpuBuffer,
-    ggml_type: GgmlType,
-    in_dim: u32,
-    out_dim: u32,
 }
 
 struct LayerWeights {
@@ -488,6 +477,7 @@ impl Qwen3GpuModel {
     pub fn prefill_and_pin_prefix(
         &mut self,
         vocab: PersonalVocabulary,
+        shift_enter_newlines: bool,
         prefix_tokens: Vec<u32>,
     ) -> Result<f64> {
         if prefix_tokens.is_empty() {
@@ -511,7 +501,8 @@ impl Qwen3GpuModel {
             let _ = self.forward_batch_inner(&prefix_tokens[offset..chunk_end], OutputMode::None)?;
             offset = chunk_end;
         }
-        self.kv_cache.pin_current_prefix(vocab, prefix_tokens)?;
+        self.kv_cache
+            .pin_current_prefix(vocab, shift_enter_newlines, prefix_tokens)?;
         Ok(start.elapsed().as_secs_f64() * 1000.0)
     }
 
@@ -599,14 +590,7 @@ impl Qwen3GpuModel {
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
         let generated_tokens = generated.len();
-        let decode_steps = generated_tokens.saturating_sub(1);
-        let decode_tok_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
-            (decode_steps as f64) / (decode_ms / 1000.0)
-        } else if generated_tokens > 0 && decode_ms > 0.0 {
-            (generated_tokens as f64) / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let decode_tok_per_sec = decode_tok_per_sec(generated_tokens, decode_ms);
 
         Ok((
             generated,
@@ -685,14 +669,7 @@ impl Qwen3GpuModel {
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
         let generated_tokens = generated.len();
-        let decode_steps = generated_tokens.saturating_sub(1);
-        let decode_tok_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
-            (decode_steps as f64) / (decode_ms / 1000.0)
-        } else if generated_tokens > 0 && decode_ms > 0.0 {
-            (generated_tokens as f64) / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let decode_tok_per_sec = decode_tok_per_sec(generated_tokens, decode_ms);
 
         Ok((
             generated,
@@ -1256,57 +1233,6 @@ impl SpeculativeTarget for Qwen3GpuModel {
     fn rollback_kv(&mut self, new_len: usize) -> Result<()> {
         self.kv_cache.truncate(new_len)
     }
-}
-
-fn upload_f32_vector(
-    ctx: &Arc<VulkanContext>,
-    gguf: &GgufFile,
-    name: &str,
-    staging: &mut GpuBuffer,
-) -> Result<GpuBuffer> {
-    let info = gguf
-        .tensor_info(name)
-        .ok_or_else(|| VulkanEngineError::Model(format!("missing tensor '{name}'")))?;
-    if info.ggml_type != GgmlType::F32 {
-        return Err(VulkanEngineError::Model(format!(
-            "expected F32 tensor for '{name}', got {:?}",
-            info.ggml_type
-        )));
-    }
-    let bytes = gguf.read_tensor_bytes(name)?;
-    ctx.upload_bytes_to_device_local(&bytes, staging)
-}
-
-fn upload_matrix(
-    ctx: &Arc<VulkanContext>,
-    gguf: &GgufFile,
-    name: &str,
-    staging: &mut GpuBuffer,
-) -> Result<WeightMatrix> {
-    let info = gguf
-        .tensor_info(name)
-        .ok_or_else(|| VulkanEngineError::Model(format!("missing tensor '{name}'")))?;
-    if info.dims.len() != 2 {
-        return Err(VulkanEngineError::Model(format!(
-            "expected 2D matrix tensor for '{name}', got dims {:?}",
-            info.dims
-        )));
-    }
-    let in_dim = info.dims[0] as u32;
-    let out_dim = info.dims[1] as u32;
-    let ggml_type = info.ggml_type;
-    let total_bytes = info.byte_size;
-
-    let buffer = ctx.upload_streamed_to_device_local(total_bytes, staging, |chunk_cap, write_fn| {
-        gguf.stream_tensor_chunks(name, chunk_cap, |dst_off, chunk| write_fn(dst_off, chunk))
-    })?;
-
-    Ok(WeightMatrix {
-        buffer,
-        ggml_type,
-        in_dim,
-        out_dim,
-    })
 }
 
 #[inline]

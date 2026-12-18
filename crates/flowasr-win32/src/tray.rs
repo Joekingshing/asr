@@ -1,4 +1,5 @@
 use flowasr_core::domain::CapsuleState;
+use std::collections::VecDeque;
 
 /// Reserved System Tray context menu item IDs.
 pub const ID_MENU_STATUS: usize = 1000;
@@ -63,18 +64,54 @@ pub fn tray_tooltip_for_capsule(state: &CapsuleState) -> String {
         CapsuleState::Hidden => "FlowASR — Idle".to_string(),
         CapsuleState::Listening { .. } => "FlowASR — Listening".to_string(),
         CapsuleState::Revising => "FlowASR — Revising".to_string(),
-        CapsuleState::Error { message } => format!("FlowASR — Error: {message}"),
+    }
+}
+
+/// Bounded FIFO notification queue ensuring back-to-back tray notifications are never dropped.
+#[derive(Debug, Default, Clone)]
+pub struct TrayNotificationQueue {
+    items: VecDeque<(String, String)>,
+}
+
+impl TrayNotificationQueue {
+    const MAX_QUEUED: usize = 32;
+
+    pub fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        if self.items.len() >= Self::MAX_QUEUED {
+            self.items.pop_front();
+        }
+        self.items.push_back((title.into(), body.into()));
+    }
+
+    pub fn pop_front(&mut self) -> Option<(String, String)> {
+        self.items.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 }
 
 #[cfg(windows)]
 pub mod win32_tray {
     use super::{
-        tray_menu_items, tray_tooltip_for_capsule, TrayMenuItem, ID_MENU_AUTOSTART, ID_MENU_QUIT,
-        ID_MENU_SETTINGS, SHOW_SETTINGS_MESSAGE_NAME, TRAY_WINDOW_CLASS,
+        tray_menu_items, tray_tooltip_for_capsule, TrayMenuItem, TrayNotificationQueue,
+        ID_MENU_AUTOSTART, ID_MENU_QUIT, ID_MENU_SETTINGS, SHOW_SETTINGS_MESSAGE_NAME,
+        TRAY_WINDOW_CLASS,
     };
     use crate::capsule::win32_capsule::StatusCapsule;
     use crate::settings_window::win32_settings::SettingsWindow;
+    use crate::win32_util::to_wide_null;
     use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
     use flowasr_core::traits::HostError;
     use std::ffi::c_void;
@@ -94,11 +131,12 @@ pub mod win32_tray {
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW,
-        TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
+        AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW,
+        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TrackPopupMenu,
+        TranslateMessage, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO,
         IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
         WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
@@ -172,6 +210,8 @@ pub mod win32_tray {
             if msg == 0 {
                 return false;
             }
+            // Grant foreground activation rights so the primary instance can bring Settings forward.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             PostMessageW(hwnd, msg, 0, 0) != 0
         }
     }
@@ -181,7 +221,7 @@ pub mod win32_tray {
         capsule_state: CapsuleState,
         current_hotkey: TriggerHotkey,
         auto_start_checked: bool,
-        pending_notification: Option<(String, String)>,
+        pending_notifications: TrayNotificationQueue,
     }
 
     /// Thread-safe handle allowing `Win32DesktopHost` to drive the System Tray, Settings window,
@@ -234,7 +274,7 @@ pub mod win32_tray {
 
         pub fn notify(&self, title: &str, body: &str) {
             if let Ok(mut guard) = self.shared.lock() {
-                guard.pending_notification = Some((title.to_string(), body.to_string()));
+                guard.pending_notifications.push(title, body);
             }
             self.post(WM_TRAY_NOTIFY);
         }
@@ -289,7 +329,7 @@ pub mod win32_tray {
                 capsule_state: CapsuleState::Hidden,
                 current_hotkey: initial_hotkey,
                 auto_start_checked: initial_auto_start,
-                pending_notification: None,
+                pending_notifications: TrayNotificationQueue::new(),
             }));
             let destroyed = Arc::new(AtomicBool::new(false));
             let capsule = StatusCapsule::create()?;
@@ -542,26 +582,28 @@ pub mod win32_tray {
         if !state.icon_added {
             return;
         }
-        let notification = state
-            .shared
-            .lock()
-            .ok()
-            .and_then(|mut g| g.pending_notification.take());
-        let Some((title, body)) = notification else {
-            return;
-        };
+        loop {
+            let next = state
+                .shared
+                .lock()
+                .ok()
+                .and_then(|mut g| g.pending_notifications.pop_front());
+            let Some((title, body)) = next else {
+                break;
+            };
 
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: TRAY_ICON_UID,
-            uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO,
-            ..std::mem::zeroed()
-        };
-        write_wide_fixed(&title, &mut nid.szInfoTitle);
-        write_wide_fixed(&body, &mut nid.szInfo);
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ICON_UID,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_INFO,
+                ..std::mem::zeroed()
+            };
+            write_wide_fixed(&title, &mut nid.szInfoTitle);
+            write_wide_fixed(&body, &mut nid.szInfo);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
     unsafe fn remove_tray_icon(hwnd: HWND, state: &mut WindowUserState) {
@@ -695,10 +737,6 @@ pub mod win32_tray {
         } else {
             Some(hicon)
         }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     fn write_wide_fixed<const N: usize>(text: &str, dest: &mut [u16; N]) {

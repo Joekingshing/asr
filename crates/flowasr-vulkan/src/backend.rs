@@ -7,14 +7,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use flowasr_core::domain::{
-    PersonalVocabulary as CoreVocabulary, RevisionOutput as CoreRevisionOutput,
-};
+use flowasr_core::domain::{PersonalVocabulary, RevisionOutput};
 use flowasr_core::traits::{GpuLifecycle, InferenceError, RevisionEngine, SecondPassAsr};
 
 use crate::qwen3::ForwardTimings;
 use crate::qwen3_asr::{AsrConfig, AsrTimings, Qwen3AsrEngine};
-use crate::tokenizer::PersonalVocabulary as VkVocabulary;
 use crate::vk::VulkanContext;
 use crate::{EngineConfig, Qwen3Engine, VulkanEngineError};
 
@@ -26,7 +23,9 @@ pub struct VulkanGpuConfig {
     /// Local path to the Stage-3 `Qwen3-1.7B` GGUF model, or `None` if unavailable/disabled.
     pub revision_model: Option<PathBuf>,
     /// Initial Personal Vocabulary pinned in the Stage-3 KV cache on load/reload.
-    pub initial_vocab: CoreVocabulary,
+    pub initial_vocab: PersonalVocabulary,
+    /// Initial `shift_enter_newlines` setting pinned in the Stage-3 KV cache on load/reload.
+    pub shift_enter_newlines: bool,
     /// Stage-2 `Qwen3-ASR-0.6B` decoder configuration.
     pub asr_config: AsrConfig,
     /// Stage-3 `Qwen3-1.7B` decoder & speculative copy-decoding configuration.
@@ -199,7 +198,8 @@ impl GpuLifecycle for VulkanGpuBackend {
                 rev.reload()
             } else {
                 let mut cfg = self.config.revision_config.clone();
-                cfg.initial_vocab = Some(to_vk_vocab(&self.config.initial_vocab));
+                cfg.initial_vocab = Some(self.config.initial_vocab.clone());
+                cfg.shift_enter_newlines = self.config.shift_enter_newlines;
                 Qwen3Engine::load_with_context(Arc::clone(&ctx), rev_path, cfg).map(|engine| {
                     st.revision = Some(engine);
                 })
@@ -287,8 +287,8 @@ impl SecondPassAsr for VulkanGpuBackend {
     fn transcribe_segment(
         &self,
         pcm_16k: &[f32],
-        vocab: &CoreVocabulary,
-        draft_hint: Option<&str>,
+        vocab: &PersonalVocabulary,
+        live_stream_hint: Option<&str>,
     ) -> Result<String, InferenceError> {
         let mut st = self
             .state
@@ -303,9 +303,8 @@ impl SecondPassAsr for VulkanGpuBackend {
             ));
         }
 
-        let vk_vocab = to_vk_vocab(vocab);
         let out = asr
-            .transcribe_pcm_16k(pcm_16k, &vk_vocab, draft_hint)
+            .transcribe_pcm_16k(pcm_16k, vocab, live_stream_hint)
             .map_err(map_vk_err)?;
         if let Ok(mut tel) = self.telemetry.lock() {
             tel.last_asr_timings = Some(out.timings);
@@ -315,7 +314,11 @@ impl SecondPassAsr for VulkanGpuBackend {
 }
 
 impl RevisionEngine for VulkanGpuBackend {
-    fn warm_system_prompt(&self, vocab: &CoreVocabulary) -> Result<(), InferenceError> {
+    fn warm_system_prompt(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
         let mut st = self
             .state
             .lock()
@@ -329,8 +332,9 @@ impl RevisionEngine for VulkanGpuBackend {
             ));
         }
 
-        let vk_vocab = to_vk_vocab(vocab);
-        let report = rev.warm_system_prompt(&vk_vocab).map_err(map_vk_err)?;
+        let report = rev
+            .warm_system_prompt(vocab, shift_enter_newlines)
+            .map_err(map_vk_err)?;
         if let Ok(mut tel) = self.telemetry.lock() {
             tel.revision_startup_warm_ms = report.prefill_ms;
         }
@@ -340,8 +344,9 @@ impl RevisionEngine for VulkanGpuBackend {
     fn revise(
         &self,
         raw_transcript: &str,
-        vocab: &CoreVocabulary,
-    ) -> Result<CoreRevisionOutput, InferenceError> {
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<RevisionOutput, InferenceError> {
         let mut st = self
             .state
             .lock()
@@ -355,21 +360,18 @@ impl RevisionEngine for VulkanGpuBackend {
             ));
         }
 
-        let vk_vocab = to_vk_vocab(vocab);
-        let out = rev.revise(raw_transcript, &vk_vocab).map_err(map_vk_err)?;
+        let out = rev
+            .revise(raw_transcript, vocab, shift_enter_newlines)
+            .map_err(map_vk_err)?;
         if let Ok(mut tel) = self.telemetry.lock() {
             tel.last_revision_timings = Some(out.timings);
         }
         if out.is_clear {
-            Ok(CoreRevisionOutput::Clear)
+            Ok(RevisionOutput::Clear)
         } else {
-            Ok(CoreRevisionOutput::Text(out.text))
+            Ok(RevisionOutput::Text(out.text))
         }
     }
-}
-
-fn to_vk_vocab(vocab: &CoreVocabulary) -> VkVocabulary {
-    VkVocabulary::new(vocab.terms().to_vec())
 }
 
 fn map_vk_err(err: VulkanEngineError) -> InferenceError {

@@ -1,6 +1,7 @@
 pub mod audio_mel;
 pub mod backend;
 pub mod gguf;
+pub(crate) mod gpu_common;
 pub mod kv_cache;
 pub mod qwen3;
 pub mod qwen3_asr;
@@ -12,18 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use flowasr_core::domain::{PersonalVocabulary, RevisionOutput as CoreRevisionOutput};
+use flowasr_core::text::parse_revision_sentinel;
 use thiserror::Error;
 
 use crate::gguf::{GgufFile, Qwen3HyperParams};
 use crate::qwen3::{ForwardTimings, Qwen3GpuModel};
 use crate::speculative::SpeculativeConfig;
-use crate::tokenizer::{PersonalVocabulary, Qwen3Tokenizer};
+use crate::tokenizer::{Qwen3Tokenizer, REVISION_PROMPT_SUFFIX};
 use crate::vk::{GpuDeviceInfo, VulkanContext};
 pub use backend::{GpuPipelineTelemetry, VulkanGpuBackend, VulkanGpuConfig};
 pub use qwen3_asr::{AsrConfig, AsrTimings, AsrTranscription, Qwen3AsrEngine};
-
-const REVISION_PROMPT_SUFFIX: &str =
-    "</raw><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
 #[derive(Debug, Error)]
 pub enum VulkanEngineError {
@@ -51,8 +51,11 @@ pub struct EngineConfig {
     /// Maximum number of generated tokens per Revision pass (default: 128).
     pub max_new_tokens: usize,
     /// Initial Personal Vocabulary whose static system-prompt prefix KV cache is pre-computed and
-    /// pinned in VRAM on `load()` (and `reload()`). Defaults to `Some(PersonalVocabulary::default_flowasr())`.
+    /// pinned in VRAM on `load()` (and `reload()`). Defaults to `Some(PersonalVocabulary::default())`.
     pub initial_vocab: Option<PersonalVocabulary>,
+    /// Whether the Stage-3 Revision prompt permits newline-separated list output (`Shift+Enter`).
+    /// Defaults to `false` (strict single-line safety).
+    pub shift_enter_newlines: bool,
     /// Enables prompt-lookup speculative copy-decoding during `revise()` (default: true).
     pub speculative_decoding: bool,
     /// Parameters for prompt-lookup speculative copy-decoding (default: max 15 drafts -> batch <= 16).
@@ -64,7 +67,8 @@ impl Default for EngineConfig {
         Self {
             max_seq_len: 2048,
             max_new_tokens: 128,
-            initial_vocab: Some(PersonalVocabulary::default_flowasr()),
+            initial_vocab: Some(PersonalVocabulary::default()),
+            shift_enter_newlines: false,
             speculative_decoding: true,
             speculative_config: SpeculativeConfig::default(),
         }
@@ -84,9 +88,9 @@ pub struct WarmPrefixReport {
     pub wmma_active: bool,
 }
 
-/// Output and latency breakdown of a single Revision pass.
+/// Output and latency breakdown of a single GPU Revision pass.
 #[derive(Debug, Clone)]
-pub struct RevisionOutput {
+pub struct VulkanRevisionResult {
     /// Final revised text (trimmed). Equals `"[CLEAR]"` when the speaker requested full cancellation.
     pub text: String,
     /// True if the Revision engine returned the `[CLEAR]` full-cancellation sentinel.
@@ -108,7 +112,7 @@ pub struct Qwen3Engine {
     config: EngineConfig,
     tokenizer: Qwen3Tokenizer,
     cached_suffix_ids: Vec<u32>,
-    pinned_vocab_hint: Option<PersonalVocabulary>,
+    pinned_prefix_hint: Option<(PersonalVocabulary, bool)>,
     hyperparams: Qwen3HyperParams,
     gpu_model: Option<Qwen3GpuModel>,
     load_ms: f64,
@@ -140,6 +144,7 @@ impl Qwen3Engine {
         let gpu_model = Qwen3GpuModel::load(Arc::clone(&ctx), &gguf, config.max_seq_len)?;
         let load_ms = start.elapsed().as_secs_f64() * 1000.0;
 
+        let initial_shift_enter = config.shift_enter_newlines;
         let initial_vocab = config.initial_vocab.clone();
         let mut engine = Self {
             ctx,
@@ -147,7 +152,9 @@ impl Qwen3Engine {
             config,
             tokenizer,
             cached_suffix_ids,
-            pinned_vocab_hint: initial_vocab.clone(),
+            pinned_prefix_hint: initial_vocab
+                .as_ref()
+                .map(|v| (v.clone(), initial_shift_enter)),
             hyperparams,
             gpu_model: Some(gpu_model),
             load_ms,
@@ -155,7 +162,7 @@ impl Qwen3Engine {
         };
 
         if let Some(vocab) = initial_vocab {
-            let report = engine.warm_system_prompt(&vocab)?;
+            let report = engine.warm_system_prompt(&vocab, initial_shift_enter)?;
             engine.startup_warm_ms = report.prefill_ms;
         }
 
@@ -179,7 +186,7 @@ impl Qwen3Engine {
     }
 
     /// Reloads the GPU weights and KV cache from the configured GGUF path after `unload()`,
-    /// re-pinning the last warmed Personal Vocabulary prefix if one was active.
+    /// re-pinning the last warmed `(PersonalVocabulary, shift_enter_newlines)` prefix if active.
     pub fn reload(&mut self) -> Result<()> {
         if self.gpu_model.is_some() {
             return Ok(());
@@ -190,8 +197,8 @@ impl Qwen3Engine {
         self.gpu_model = Some(gpu_model);
         self.load_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-        if let Some(vocab) = self.pinned_vocab_hint.clone() {
-            let report = self.warm_system_prompt(&vocab)?;
+        if let Some((vocab, shift_enter)) = self.pinned_prefix_hint.clone() {
+            let report = self.warm_system_prompt(&vocab, shift_enter)?;
             self.startup_warm_ms = report.prefill_ms;
         }
         Ok(())
@@ -237,11 +244,15 @@ impl Qwen3Engine {
             .is_some_and(Qwen3GpuModel::is_wmma_active)
     }
 
-    /// Returns true if the GPU KV cache currently holds a pinned system-prompt prefix for `vocab`.
-    pub fn is_prefix_pinned_for(&self, vocab: &PersonalVocabulary) -> bool {
+    /// Returns true if the GPU KV cache currently holds a pinned system-prompt prefix for `(vocab, shift_enter_newlines)`.
+    pub fn is_prefix_pinned_for(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> bool {
         self.gpu_model
             .as_ref()
-            .is_some_and(|m| m.kv_cache().matches_pinned_vocab(vocab))
+            .is_some_and(|m| m.kv_cache().matches_pinned_prefix(vocab, shift_enter_newlines))
     }
 
     /// Number of static prefix tokens currently pinned in GPU KV cache (`0` if unpinned/unloaded).
@@ -253,17 +264,24 @@ impl Qwen3Engine {
 
     /// Pre-computes and pins the fixed system prompt + Personal Vocabulary prefix KV cache in VRAM.
     ///
-    /// When the exact `vocab` is already pinned, returns immediately in `0.0 ms` (`reused = true`).
-    /// When `vocab` changes (or no prefix is pinned), invalidates the old prefix and pre-computes
+    /// When the exact `(vocab, shift_enter_newlines)` is already pinned, returns immediately in `0.0 ms` (`reused = true`).
+    /// When either changes (or no prefix is pinned), invalidates the old prefix and pre-computes
     /// the new prefix once via batched WMMA prefill.
-    pub fn warm_system_prompt(&mut self, vocab: &PersonalVocabulary) -> Result<WarmPrefixReport> {
+    pub fn warm_system_prompt(
+        &mut self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<WarmPrefixReport> {
         let model = self
             .gpu_model
             .as_mut()
             .ok_or(VulkanEngineError::Unloaded)?;
         let wmma_active = model.is_wmma_active();
 
-        if model.kv_cache().matches_pinned_vocab(vocab) {
+        if model
+            .kv_cache()
+            .matches_pinned_prefix(vocab, shift_enter_newlines)
+        {
             return Ok(WarmPrefixReport {
                 reused: true,
                 prefix_tokens: model.kv_cache().pinned_prefix_len(),
@@ -272,10 +290,13 @@ impl Qwen3Engine {
             });
         }
 
-        let prefix_ids = self.tokenizer.encode_revision_prefix(vocab)?;
+        let prefix_ids = self
+            .tokenizer
+            .encode_revision_prefix(vocab, shift_enter_newlines)?;
         let prefix_tokens = prefix_ids.len();
-        let prefill_ms = model.prefill_and_pin_prefix(vocab.clone(), prefix_ids)?;
-        self.pinned_vocab_hint = Some(vocab.clone());
+        let prefill_ms =
+            model.prefill_and_pin_prefix(vocab.clone(), shift_enter_newlines, prefix_ids)?;
+        self.pinned_prefix_hint = Some((vocab.clone(), shift_enter_newlines));
 
         Ok(WarmPrefixReport {
             reused: false,
@@ -320,8 +341,14 @@ impl Qwen3Engine {
         &mut self,
         raw_transcript: &str,
         vocab: &PersonalVocabulary,
-    ) -> Result<RevisionOutput> {
-        self.revise_with_speculative(raw_transcript, vocab, self.config.speculative_decoding)
+        shift_enter_newlines: bool,
+    ) -> Result<VulkanRevisionResult> {
+        self.revise_with_speculative(
+            raw_transcript,
+            vocab,
+            shift_enter_newlines,
+            self.config.speculative_decoding,
+        )
     }
 
     /// Executes a Revision pass with speculative decoding explicitly disabled (standard
@@ -330,8 +357,9 @@ impl Qwen3Engine {
         &mut self,
         raw_transcript: &str,
         vocab: &PersonalVocabulary,
-    ) -> Result<RevisionOutput> {
-        self.revise_with_speculative(raw_transcript, vocab, false)
+        shift_enter_newlines: bool,
+    ) -> Result<VulkanRevisionResult> {
+        self.revise_with_speculative(raw_transcript, vocab, shift_enter_newlines, false)
     }
 
     /// Executes a Revision pass with explicit control over speculative copy-decoding.
@@ -339,9 +367,10 @@ impl Qwen3Engine {
         &mut self,
         raw_transcript: &str,
         vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
         use_speculative: bool,
-    ) -> Result<RevisionOutput> {
-        let warm = self.warm_system_prompt(vocab)?;
+    ) -> Result<VulkanRevisionResult> {
+        let warm = self.warm_system_prompt(vocab, shift_enter_newlines)?;
         let transcript_ids = self.tokenizer.encode(raw_transcript, false)?;
         let mut dynamic_ids =
             Vec::with_capacity(transcript_ids.len() + self.cached_suffix_ids.len());
@@ -372,9 +401,12 @@ impl Qwen3Engine {
             timings.total_ms += warm.prefill_ms;
         }
 
-        let text = self.tokenizer.decode(&token_ids).trim().to_string();
-        let is_clear = text == "[CLEAR]";
-        Ok(RevisionOutput {
+        let decoded = self.tokenizer.decode(&token_ids);
+        let (text, is_clear) = match parse_revision_sentinel(&decoded) {
+            CoreRevisionOutput::Clear => ("[CLEAR]".to_string(), true),
+            CoreRevisionOutput::Text(t) => (t, false),
+        };
+        Ok(VulkanRevisionResult {
             text,
             is_clear,
             token_ids,

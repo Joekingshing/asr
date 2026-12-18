@@ -41,14 +41,9 @@ fn read_wav_pcm_16k_mono(path: &Path) -> Vec<f32> {
 }
 
 fn bench_root() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FLOWASR_BENCH_DIR") {
-        return PathBuf::from(explicit);
-    }
-    if cfg!(windows) {
-        PathBuf::from(r"C:\Users\joe\AppData\Local\Temp\flowasr-bench")
-    } else {
-        PathBuf::from("/mnt/c/Users/joe/AppData/Local/Temp/flowasr-bench")
-    }
+    std::env::var_os("FLOWASR_BENCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("flowasr-bench"))
 }
 
 #[test]

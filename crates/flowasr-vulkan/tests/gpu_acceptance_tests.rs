@@ -1,16 +1,24 @@
+use std::path::PathBuf;
+
 use flowasr_vulkan::tokenizer::{format_qwen3_chat_no_think, PersonalVocabulary};
 use flowasr_vulkan::{EngineConfig, Qwen3Engine};
 
-fn model_path_0_6b() -> String {
-    std::env::var("FLOWASR_QWEN3_0_6B_GGUF").unwrap_or_else(|_| {
-        r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\Qwen3-0.6B-Q4_K_M.gguf".into()
-    })
+fn bench_root() -> PathBuf {
+    std::env::var_os("FLOWASR_BENCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("flowasr-bench"))
 }
 
-fn model_path_1_7b() -> String {
-    std::env::var("FLOWASR_QWEN3_1_7B_GGUF").unwrap_or_else(|_| {
-        r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\Qwen3-1.7B-Q4_K_M.gguf".into()
-    })
+fn model_path_0_6b() -> PathBuf {
+    std::env::var_os("FLOWASR_QWEN3_0_6B_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bench_root().join("models").join("Qwen3-0.6B-Q4_K_M.gguf"))
+}
+
+fn model_path_1_7b() -> PathBuf {
+    std::env::var_os("FLOWASR_QWEN3_1_7B_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bench_root().join("models").join("Qwen3-1.7B-Q4_K_M.gguf"))
 }
 
 #[test]
@@ -95,7 +103,7 @@ fn radeon_780m_qwen3_1_7b_vram_lifecycle_and_8_case_oracle_parity() {
         "Qwen3-1.7B-Q4_K_M uses tied Q6_K token_embd.weight as lm_head"
     );
 
-    let vocab = PersonalVocabulary::default_flowasr();
+    let vocab = PersonalVocabulary::default();
 
     // Independent ground-truth greedy outputs captured from official llama-server.exe Vulkan
     // (run_srv_18101.ps1, temperature=0.0, --reasoning off) on Qwen3-1.7B-Q4_K_M.gguf:
@@ -144,7 +152,7 @@ fn radeon_780m_qwen3_1_7b_vram_lifecycle_and_8_case_oracle_parity() {
 
     for (name, raw, oracle_expected) in reference_8_cases {
         let out = engine
-            .revise(raw, &vocab)
+            .revise(raw, &vocab, false)
             .unwrap_or_else(|e| panic!("case {name} failed: {e}"));
         println!(
             "[{name}] prefill={:.1}ms | decode={:.1} tok/s | wall={:.1}ms | out={:?}",
@@ -170,7 +178,7 @@ fn radeon_780m_qwen3_1_7b_vram_lifecycle_and_8_case_oracle_parity() {
     // 1. Cross-clause Self-Correction & anti-answering already asserted via exact oracle equality above.
     // 2. [CLEAR] full-cancellation sentinel detection on GPU:
     let clear_out = engine
-        .revise("明天上午开会，算了全删掉不要了", &vocab)
+        .revise("明天上午开会，算了全删掉不要了", &vocab, false)
         .expect("clear sentinel test");
     println!(
         "[clear_sentinel] wall={:.1}ms | is_clear={} | out={:?}",
@@ -184,7 +192,7 @@ fn radeon_780m_qwen3_1_7b_vram_lifecycle_and_8_case_oracle_parity() {
 
     // 3. Personal Vocabulary casing applied by Qwen3-1.7B on GPU:
     let vocab_out = engine
-        .revise("帮我用 rust 写个 python 脚本", &vocab)
+        .revise("帮我用 rust 写个 python 脚本", &vocab, false)
         .expect("vocab casing test");
     println!(
         "[vocab_casing] wall={:.1}ms | out={:?}",
@@ -205,7 +213,7 @@ fn radeon_780m_qwen3_1_7b_vram_lifecycle_and_8_case_oracle_parity() {
 #[test]
 #[ignore = "requires host AMD Radeon 780M Vulkan 1.3 GPU and local Qwen3-1.7B-Q4_K_M.gguf"]
 fn radeon_780m_qwen3_1_7b_wmma_pinned_kv_speculative_parity_and_381ms_gate() {
-    let vocab = PersonalVocabulary::default_flowasr();
+    let vocab = PersonalVocabulary::default();
     let mut engine = Qwen3Engine::load(model_path_1_7b(), EngineConfig::default())
         .expect("initialize Radeon 780M Vulkan 1.3 engine with Qwen3-1.7B");
 
@@ -227,7 +235,7 @@ fn radeon_780m_qwen3_1_7b_wmma_pinned_kv_speculative_parity_and_381ms_gate() {
 
     // 2. Assert startup pinned KV prefix exists and repeat warm_system_prompt is a 0 ms no-op
     assert!(
-        engine.is_prefix_pinned_for(&vocab),
+        engine.is_prefix_pinned_for(&vocab, false),
         "system prompt + default Personal Vocabulary prefix must be pinned on load"
     );
     let pinned_len = engine.pinned_prefix_tokens();
@@ -236,7 +244,7 @@ fn radeon_780m_qwen3_1_7b_wmma_pinned_kv_speculative_parity_and_381ms_gate() {
         "expected >250 static pinned prefix tokens, got {pinned_len}"
     );
     let warm_reuse = engine
-        .warm_system_prompt(&vocab)
+        .warm_system_prompt(&vocab, false)
         .expect("idempotent warm_system_prompt");
     assert!(warm_reuse.reused, "expected 0 ms pinned prefix reuse");
     assert_eq!(warm_reuse.prefill_ms, 0.0);
@@ -301,10 +309,10 @@ fn radeon_780m_qwen3_1_7b_wmma_pinned_kv_speculative_parity_and_381ms_gate() {
     for (name, raw, oracle_expected, is_copy_heavy) in reference_8_cases {
         // Run speculative first so it does not benefit from GPU clock warm-up by standard decode
         let spec_out = engine
-            .revise(raw, &vocab)
+            .revise(raw, &vocab, false)
             .unwrap_or_else(|e| panic!("speculative case {name} failed: {e}"));
         let std_out = engine
-            .revise_standard(raw, &vocab)
+            .revise_standard(raw, &vocab, false)
             .unwrap_or_else(|e| panic!("standard case {name} failed: {e}"));
 
         assert_eq!(
@@ -372,24 +380,19 @@ fn radeon_780m_qwen3_1_7b_wmma_pinned_kv_speculative_parity_and_381ms_gate() {
     );
 
     // 4. Verify Personal Vocabulary change invalidates & re-pins KV prefix ONCE, then reuses at 0 ms
-    let custom_vocab = PersonalVocabulary::new(vec![
-        "FlowASR".into(),
-        "Vulkan".into(),
-        "Radeon".into(),
-        "Rust".into(),
-    ]);
+    let custom_vocab = PersonalVocabulary::new(["FlowASR", "Vulkan", "Radeon", "Rust"]);
     let changed_out = engine
-        .revise("今天天气不错我们去散步吧", &custom_vocab)
+        .revise("今天天气不错我们去散步吧", &custom_vocab, false)
         .expect("revise with changed Personal Vocabulary");
     assert!(
         changed_out.timings.system_prefill_ms > 0.0,
         "changing Personal Vocabulary must invalidate and recompute the pinned system prefix"
     );
-    assert!(engine.is_prefix_pinned_for(&custom_vocab));
-    assert!(!engine.is_prefix_pinned_for(&vocab));
+    assert!(engine.is_prefix_pinned_for(&custom_vocab, false));
+    assert!(!engine.is_prefix_pinned_for(&vocab, false));
 
     let repeat_custom = engine
-        .revise("帮我用 Rust 写一个快速排序函数，时间复杂度尽量低一点", &custom_vocab)
+        .revise("帮我用 Rust 写一个快速排序函数，时间复杂度尽量低一点", &custom_vocab, false)
         .expect("repeat revise with same changed Personal Vocabulary");
     assert_eq!(
         repeat_custom.timings.system_prefill_ms, 0.0,

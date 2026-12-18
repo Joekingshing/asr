@@ -142,23 +142,20 @@ pub use win32_safety_guard::{current_foreground_hwnd, SafetyGuardHooks};
 #[cfg(windows)]
 mod win32_safety_guard {
     use super::SafetyGuardState;
+    use crate::win32_util::Win32HookThread;
     use flowasr_core::domain::HostEvent;
     use flowasr_core::traits::HostError;
     use std::cell::RefCell;
     use std::panic::catch_unwind;
     use std::ptr::null_mut;
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc::Sender;
     use std::sync::Arc;
-    use std::thread::{self, JoinHandle};
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW,
-        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        EVENT_SYSTEM_FOREGROUND, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_MOUSE_LL,
-        WINEVENT_OUTOFCONTEXT, WM_QUIT,
+        CallNextHookEx, GetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx,
+        EVENT_SYSTEM_FOREGROUND, HHOOK, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
     };
 
     struct SafetyGuardThreadContext {
@@ -176,6 +173,23 @@ mod win32_safety_guard {
         unsafe { GetForegroundWindow() as usize }
     }
 
+    struct SafetyGuardCleanup {
+        mouse_hook: HHOOK,
+        fg_hook: HWINEVENTHOOK,
+    }
+
+    impl Drop for SafetyGuardCleanup {
+        fn drop(&mut self) {
+            unsafe {
+                UnhookWinEvent(self.fg_hook);
+                UnhookWindowsHookEx(self.mouse_hook);
+            }
+            SAFETY_GUARD_CONTEXT.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
     /// Dedicated Win32 hook thread owning global `WH_MOUSE_LL` and
     /// `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hooks for the **Safety Guard**.
     ///
@@ -183,8 +197,7 @@ mod win32_safety_guard {
     /// `PacedInjector`, providing lock-free atomic cancellation before any subsequent Backspace
     /// or character is injected.
     pub struct SafetyGuardHooks {
-        thread_id: u32,
-        join_handle: Option<JoinHandle<()>>,
+        _thread: Win32HookThread,
     }
 
     impl SafetyGuardHooks {
@@ -192,94 +205,51 @@ mod win32_safety_guard {
             state: Arc<SafetyGuardState>,
             event_tx: Sender<HostEvent>,
         ) -> Result<Self, HostError> {
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, HostError>>(1);
+            let thread = Win32HookThread::spawn("flowasr-safety-guard", move || unsafe {
+                SAFETY_GUARD_CONTEXT.with(|cell| {
+                    *cell.borrow_mut() = Some(SafetyGuardThreadContext { state, event_tx });
+                });
 
-            let join_handle = thread::Builder::new()
-                .name("flowasr-safety-guard".to_string())
-                .spawn(move || unsafe {
-                    // Force creation of the thread message queue before reporting readiness.
-                    let mut init_msg: MSG = std::mem::zeroed();
-                    PeekMessageW(&mut init_msg, null_mut(), 0, 0, PM_NOREMOVE);
-
-                    let thread_id = GetCurrentThreadId();
+                let hmod = GetModuleHandleW(null_mut());
+                let mouse_hook =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
+                if mouse_hook.is_null() {
+                    let err = GetLastError();
                     SAFETY_GUARD_CONTEXT.with(|cell| {
-                        *cell.borrow_mut() = Some(SafetyGuardThreadContext { state, event_tx });
+                        *cell.borrow_mut() = None;
                     });
+                    return Err(HostError::HookRegistration(format!(
+                        "SetWindowsHookExW(WH_MOUSE_LL) failed with Win32 error {err}"
+                    )));
+                }
 
-                    let hmod = GetModuleHandleW(null_mut());
-                    let mouse_hook =
-                        SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
-                    if mouse_hook.is_null() {
-                        let err = GetLastError();
-                        SAFETY_GUARD_CONTEXT.with(|cell| {
-                            *cell.borrow_mut() = None;
-                        });
-                        let _ = ready_tx.send(Err(HostError::HookRegistration(format!(
-                            "SetWindowsHookExW(WH_MOUSE_LL) failed with Win32 error {err}"
-                        ))));
-                        return;
-                    }
-
-                    let fg_hook = SetWinEventHook(
-                        EVENT_SYSTEM_FOREGROUND,
-                        EVENT_SYSTEM_FOREGROUND,
-                        null_mut(),
-                        Some(win_event_foreground_proc),
-                        0,
-                        0,
-                        WINEVENT_OUTOFCONTEXT,
-                    );
-                    if fg_hook.is_null() {
-                        let err = GetLastError();
-                        UnhookWindowsHookEx(mouse_hook);
-                        SAFETY_GUARD_CONTEXT.with(|cell| {
-                            *cell.borrow_mut() = None;
-                        });
-                        let _ = ready_tx.send(Err(HostError::HookRegistration(format!(
-                            "SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed with Win32 error {err}"
-                        ))));
-                        return;
-                    }
-
-                    let _ = ready_tx.send(Ok(thread_id));
-
-                    let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-
-                    UnhookWinEvent(fg_hook);
+                let fg_hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    null_mut(),
+                    Some(win_event_foreground_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if fg_hook.is_null() {
+                    let err = GetLastError();
                     UnhookWindowsHookEx(mouse_hook);
                     SAFETY_GUARD_CONTEXT.with(|cell| {
                         *cell.borrow_mut() = None;
                     });
+                    return Err(HostError::HookRegistration(format!(
+                        "SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed with Win32 error {err}"
+                    )));
+                }
+
+                Ok(SafetyGuardCleanup {
+                    mouse_hook,
+                    fg_hook,
                 })
-                .map_err(|e| {
-                    HostError::HookRegistration(format!(
-                        "failed to spawn Safety Guard hook thread: {e}"
-                    ))
-                })?;
+            })?;
 
-            let thread_id = ready_rx.recv().map_err(|_| {
-                HostError::HookRegistration("Safety Guard hook thread exited prematurely".into())
-            })??;
-
-            Ok(Self {
-                thread_id,
-                join_handle: Some(join_handle),
-            })
-        }
-    }
-
-    impl Drop for SafetyGuardHooks {
-        fn drop(&mut self) {
-            unsafe {
-                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
-            }
-            if let Some(handle) = self.join_handle.take() {
-                let _ = handle.join();
-            }
+            Ok(Self { _thread: thread })
         }
     }
 
