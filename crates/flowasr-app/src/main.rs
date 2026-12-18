@@ -72,7 +72,7 @@ fn main() -> ExitCode {
 
     #[cfg(windows)]
     {
-        if let Err(err) = run_windows_app(config) {
+        if let Err(err) = run_windows_app(config, config_path) {
             eprintln!("FlowASR runtime error: {err}");
             return ExitCode::FAILURE;
         }
@@ -81,23 +81,36 @@ fn main() -> ExitCode {
 
     #[cfg(not(windows))]
     {
-        let _ = config;
+        let _ = (config, config_path);
         eprintln!("FlowASR v1 targets native Windows 11. Run with --check-config to validate config.toml on non-Windows hosts.");
         ExitCode::SUCCESS
     }
 }
 
 #[cfg(windows)]
-fn run_windows_app(config: AppConfig) -> Result<(), String> {
+fn run_windows_app(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
     use flowasr_core::domain::SessionPhase;
     use flowasr_core::placeholder::PlaceholderInferenceBackend;
     use flowasr_core::session::DictationController;
     use flowasr_core::traits::DesktopHost;
-    use flowasr_win32::Win32DesktopHost;
+    use flowasr_win32::{
+        notify_existing_instance_to_open_settings, InstanceAcquisition, SingleInstanceGuard,
+        Win32DesktopHost,
+    };
     use std::sync::mpsc::RecvTimeoutError;
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    // Single-instance check: a second launch (e.g. from a pinned taskbar icon) opens the running
+    // instance's Settings window instead of creating a duplicate tray icon.
+    let _instance_guard = match SingleInstanceGuard::acquire().map_err(|e| e.to_string())? {
+        InstanceAcquisition::Primary(guard) => guard,
+        InstanceAcquisition::AlreadyRunning => {
+            notify_existing_instance_to_open_settings();
+            return Ok(());
+        }
+    };
 
     let initial_hotkey = config.trigger_hotkey.clone();
     let (host, event_rx, tray) =
@@ -108,15 +121,19 @@ fn run_windows_app(config: AppConfig) -> Result<(), String> {
     let worker = thread::Builder::new()
         .name("flowasr-controller".to_string())
         .spawn(move || {
-            let mut controller =
-                match DictationController::new(config, host_for_worker.clone(), backend) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        host_for_worker.notify_tray("FlowASR Error", &err.to_string());
-                        host_for_worker.request_tray_shutdown();
-                        return;
-                    }
-                };
+            let mut controller = match DictationController::with_config_path(
+                config,
+                config_path,
+                host_for_worker.clone(),
+                backend,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    host_for_worker.notify_tray("FlowASR Error", &err.to_string());
+                    host_for_worker.request_tray_shutdown();
+                    return;
+                }
+            };
 
             while !controller.is_quit_requested() {
                 match event_rx.recv_timeout(Duration::from_millis(20)) {

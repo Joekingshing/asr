@@ -1,11 +1,18 @@
 pub mod config;
+pub mod diff;
 pub mod domain;
 pub mod placeholder;
 pub mod session;
 pub mod testing;
+pub mod text;
 pub mod traits;
 
 pub use config::{AppConfig, ConfigError, ModelPathsConfig};
+pub use diff::{plan_buffer_diff, plan_minimal_diff, DiffEdit};
+pub use text::{
+    format_revision_text, is_session_clear_self_correction, join_session_transcript,
+    normalize_personal_vocabulary, parse_revision_sentinel,
+};
 pub use domain::{
     sanitize_live_stream_text, CapsuleState, DictationSession, HookDecision, HostEvent,
     InjectedBuffer, KeyboardHookPolicy, MemoryMode, PersonalVocabulary, RevisionOutput,

@@ -95,3 +95,109 @@ fn load_or_create_rejects_unknown_trigger_hotkey() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persist_trigger_hotkey_updates_key_while_preserving_comments_and_other_fields() {
+    let dir = unique_temp_dir("persist_hotkey");
+    let config_path = dir.join("config.toml");
+
+    let original = r#"# User's custom header comment
+# Keep this note intact!
+trigger_hotkey = "Right Alt" # preferred default key
+typing_pace_ms = 8
+shift_enter_newlines = true
+personal_vocabulary = ["FlowASR", "Rust", "Antigravity"]
+
+[models]
+# Custom model path comment
+revision_model = "D:/models/Qwen3-1.7B-Q4_K_M.gguf"
+"#;
+    fs::write(&config_path, original).expect("write original config");
+
+    AppConfig::persist_trigger_hotkey(&config_path, &TriggerHotkey::single(TriggerKey::CapsLock))
+        .expect("persist_trigger_hotkey should succeed");
+
+    let updated_raw = fs::read_to_string(&config_path).expect("read updated config");
+    assert!(
+        updated_raw.contains("# User's custom header comment"),
+        "header comments must be preserved:\n{updated_raw}"
+    );
+    assert!(
+        updated_raw.contains("# Keep this note intact!"),
+        "comments must be preserved:\n{updated_raw}"
+    );
+    assert!(
+        updated_raw.contains("# preferred default key"),
+        "inline comment on trigger_hotkey line must be preserved:\n{updated_raw}"
+    );
+    assert!(
+        updated_raw.contains("# Custom model path comment"),
+        "table comments must be preserved:\n{updated_raw}"
+    );
+    assert!(
+        updated_raw.contains("trigger_hotkey = \"CapsLock\""),
+        "trigger_hotkey value must be updated:\n{updated_raw}"
+    );
+
+    let reloaded = AppConfig::load_or_create(&config_path).expect("reload updated config");
+    assert_eq!(
+        reloaded.trigger_hotkey,
+        TriggerHotkey::single(TriggerKey::CapsLock)
+    );
+    assert_eq!(reloaded.typing_pace_ms, 8);
+    assert!(reloaded.shift_enter_newlines);
+    assert_eq!(
+        reloaded.personal_vocabulary.terms(),
+        &["FlowASR", "Rust", "Antigravity"]
+    );
+    assert_eq!(
+        reloaded.models.revision_model,
+        PathBuf::from("D:/models/Qwen3-1.7B-Q4_K_M.gguf")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persist_trigger_hotkey_inserts_top_level_key_when_missing_or_creates_commented_file() {
+    let dir = unique_temp_dir("persist_hotkey_insert");
+
+    // Case 1: Existing partial file with only a [models] table and comments (no trigger_hotkey line).
+    let partial_path = dir.join("partial.toml");
+    let partial = r#"# Minimal user config
+[models]
+revision_model = "custom.gguf"
+"#;
+    fs::write(&partial_path, partial).expect("write partial config");
+
+    AppConfig::persist_trigger_hotkey(&partial_path, &TriggerHotkey::single(TriggerKey::F8))
+        .expect("persist into partial config");
+
+    let reloaded_partial =
+        AppConfig::load_or_create(&partial_path).expect("reload partial config");
+    assert_eq!(
+        reloaded_partial.trigger_hotkey,
+        TriggerHotkey::single(TriggerKey::F8)
+    );
+    assert_eq!(
+        reloaded_partial.models.revision_model,
+        PathBuf::from("custom.gguf")
+    );
+    let partial_raw = fs::read_to_string(&partial_path).expect("read partial raw");
+    assert!(partial_raw.contains("# Minimal user config"));
+
+    // Case 2: Non-existent file creates commented default with the new hotkey.
+    let absent_path = dir.join("nested").join("config.toml");
+    AppConfig::persist_trigger_hotkey(&absent_path, &TriggerHotkey::single(TriggerKey::Pause))
+        .expect("persist into absent file");
+
+    let absent_raw = fs::read_to_string(&absent_path).expect("read newly created config");
+    assert!(absent_raw.contains("# FlowASR Configuration"));
+    let reloaded_absent = AppConfig::load_or_create(&absent_path).expect("reload absent config");
+    assert_eq!(
+        reloaded_absent.trigger_hotkey,
+        TriggerHotkey::single(TriggerKey::Pause)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
