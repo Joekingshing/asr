@@ -11,3 +11,7 @@ Uses the five default triage labels (`needs-triage`, `needs-info`, `ready-for-ag
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+## Git workflow
+
+This repo follows classic **Gitflow** with `develop` as the default branch and `--no-ff` merges. Read `docs/agents/gitflow.md` before creating branches, opening PRs, cutting a `release/*`, shipping a `hotfix/*`, or tagging `main`.
