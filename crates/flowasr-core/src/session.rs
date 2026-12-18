@@ -2,7 +2,7 @@ use crate::config::{AppConfig, ConfigError};
 use crate::diff::plan_buffer_diff;
 use crate::domain::{
     sanitize_live_stream_text, CapsuleState, DictationSession, HostEvent, InjectedBuffer,
-    RevisionOutput, Segment, SessionPhase, TriggerMode,
+    MemoryMode, RevisionOutput, Segment, SessionPhase, TriggerMode,
 };
 use crate::text::{
     format_revision_text, is_session_clear_self_correction, join_session_transcript,
@@ -13,9 +13,11 @@ use crate::traits::{
     StreamingAsr,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const PCM_SAMPLE_RATE_HZ: u64 = 16_000;
 const SILENCE_AUDIO_LEVEL_THRESHOLD: f32 = 0.02;
@@ -28,6 +30,49 @@ pub enum ControllerError {
     Inference(#[from] InferenceError),
     #[error(transparent)]
     Config(#[from] ConfigError),
+}
+
+struct GpuReloadTask {
+    finished: Arc<AtomicBool>,
+    handle: JoinHandle<Result<(), InferenceError>>,
+}
+
+impl GpuReloadTask {
+    fn spawn(
+        backend: Arc<dyn InferenceBackend>,
+        vocab: crate::domain::PersonalVocabulary,
+    ) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::clone(&finished);
+        let handle = thread::Builder::new()
+            .name("flowasr-gpu-reload".to_string())
+            .spawn(move || {
+                let result = (|| {
+                    backend.gpu_lifecycle().load()?;
+                    if let Some(revision) = backend.revision_engine() {
+                        revision.warm_system_prompt(&vocab)?;
+                    }
+                    Ok(())
+                })();
+                finished_flag.store(true, Ordering::Release);
+                result
+            })
+            .expect("spawn flowasr-gpu-reload thread");
+        Self { finished, handle }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    fn join(self) -> Result<(), InferenceError> {
+        match self.handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(InferenceError::Execution(
+                "background GPU reload thread panicked".to_string(),
+            )),
+        }
+    }
 }
 
 /// Orchestrates Dictation Session lifecycle across the `DesktopHost` and `InferenceBackend` seams.
@@ -51,6 +96,10 @@ pub struct DictationController {
     trigger_pressed_at_ms: Option<u64>,
     hybrid_latched_toggle: bool,
     quit_requested: bool,
+    last_activity_at: Instant,
+    gpu_reload_task: Option<GpuReloadTask>,
+    session_gpu_degraded: bool,
+    last_gpu_warning: Option<String>,
 }
 
 impl DictationController {
@@ -81,7 +130,11 @@ impl DictationController {
         host.set_session_active(false);
         host.update_capsule(CapsuleState::Hidden);
 
-        Ok(Self {
+        for warning in backend.startup_warnings() {
+            host.notify_tray("FlowASR", &warning);
+        }
+
+        let mut controller = Self {
             config,
             config_path,
             host,
@@ -101,7 +154,17 @@ impl DictationController {
             trigger_pressed_at_ms: None,
             hybrid_latched_toggle: false,
             quit_requested: false,
-        })
+            last_activity_at: Instant::now(),
+            gpu_reload_task: None,
+            session_gpu_degraded: false,
+            last_gpu_warning: None,
+        };
+
+        if controller.config.memory_mode == MemoryMode::AlwaysResident {
+            controller.trigger_background_gpu_reload();
+        }
+
+        Ok(controller)
     }
 
     pub fn config(&self) -> &AppConfig {
@@ -154,6 +217,52 @@ impl DictationController {
 
     pub fn is_quit_requested(&self) -> bool {
         self.quit_requested
+    }
+
+    /// Evaluates tiered idle memory unloading against `now` according to `config.memory_mode`
+    /// and `config.gpu_idle_unload_secs`. Returns `Ok(true)` if any models were unloaded.
+    pub fn poll_idle_lifecycle(&mut self, now: Instant) -> Result<bool, ControllerError> {
+        self.reap_finished_gpu_reload();
+
+        if self.active_session.is_some() || self.gpu_reload_task.is_some() {
+            return Ok(false);
+        }
+
+        match self.config.memory_mode {
+            MemoryMode::AlwaysResident => Ok(false),
+            MemoryMode::TieredIdleUnload => {
+                let timeout = Duration::from_secs(self.config.gpu_idle_unload_secs);
+                if now.saturating_duration_since(self.last_activity_at) < timeout {
+                    return Ok(false);
+                }
+                if self.backend.gpu_lifecycle().is_loaded() {
+                    self.backend.gpu_lifecycle().unload()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            MemoryMode::FullUnload => {
+                let timeout = Duration::from_secs(self.config.gpu_idle_unload_secs);
+                if now.saturating_duration_since(self.last_activity_at) < timeout {
+                    return Ok(false);
+                }
+                let mut unloaded_any = false;
+                if self.backend.gpu_lifecycle().is_loaded() {
+                    self.backend.gpu_lifecycle().unload()?;
+                    unloaded_any = true;
+                }
+                if self.backend.is_streaming_asr_loaded() {
+                    self.backend.unload_streaming_asr()?;
+                    unloaded_any = true;
+                }
+                Ok(unloaded_any)
+            }
+        }
+    }
+
+    /// Convenience wrapper calling [`Self::poll_idle_lifecycle`] with [`Instant::now`].
+    pub fn tick_idle_lifecycle(&mut self) -> Result<bool, ControllerError> {
+        self.poll_idle_lifecycle(Instant::now())
     }
 
     /// Processes a single event from `DesktopHost`.
@@ -227,6 +336,12 @@ impl DictationController {
             HostEvent::TrayQuitRequested => {
                 if self.active_session.is_some() {
                     self.cancel_session();
+                }
+                if let Some(task) = self.gpu_reload_task.take() {
+                    let _ = task.join();
+                }
+                if self.backend.gpu_lifecycle().is_loaded() {
+                    let _ = self.backend.gpu_lifecycle().unload();
                 }
                 self.quit_requested = true;
             }
@@ -303,11 +418,19 @@ impl DictationController {
     }
 
     fn start_session(&mut self) -> Result<(), ControllerError> {
+        self.reap_finished_gpu_reload();
         let stream = match self.backend.streaming_asr().create_stream() {
             Ok(s) => s,
             Err(err) => {
                 self.trigger_pressed_at_ms = None;
                 self.hybrid_latched_toggle = false;
+                let msg = match &err {
+                    InferenceError::ModelMissing(detail) => format!(
+                        "Streaming ASR unavailable ({detail}). Check [models].streaming_zipformer_dir in config.toml."
+                    ),
+                    other => format!("Streaming ASR failed to start: {other}"),
+                };
+                self.host.notify_tray("FlowASR Streaming ASR", &msg);
                 return Err(err.into());
             }
         };
@@ -330,6 +453,8 @@ impl DictationController {
         self.auto_stopped_by_long_silence = false;
         self.committed_session_text.clear();
         self.uncommitted_live_text.clear();
+        self.session_gpu_degraded = false;
+        self.last_activity_at = Instant::now();
         self.active_session = Some(DictationSession {
             id,
             phase: SessionPhase::Listening,
@@ -341,6 +466,10 @@ impl DictationController {
         self.host.set_safety_guard_active(true)?;
         self.host
             .update_capsule(CapsuleState::Listening { audio_level: 0.0 });
+
+        // Kick off non-blocking parallel GPU hot-reload immediately so Live Stream types
+        // right away while unloaded GPU models load in the background.
+        self.trigger_background_gpu_reload();
         Ok(())
     }
 
@@ -405,6 +534,7 @@ impl DictationController {
         self.uncommitted_live_text.clear();
         self.trigger_pressed_at_ms = None;
         self.hybrid_latched_toggle = false;
+        self.last_activity_at = Instant::now();
         Ok(())
     }
 
@@ -427,6 +557,7 @@ impl DictationController {
         self.uncommitted_live_text.clear();
         self.trigger_pressed_at_ms = None;
         self.hybrid_latched_toggle = false;
+        self.last_activity_at = Instant::now();
     }
 
     fn handle_audio_frame(&mut self, samples: &[f32]) -> Result<(), ControllerError> {
@@ -537,11 +668,27 @@ impl DictationController {
             return Ok(());
         }
 
-        let segment_text = self.resolve_segment_transcript(segment)?;
+        let gpu_ready = self.ensure_gpu_ready_for_revision();
+
+        // Re-check Safety Guard in case the user interacted while awaiting in-flight GPU reload.
+        if self
+            .active_session
+            .as_ref()
+            .is_none_or(|s| s.safety_guard_tripped)
+        {
+            self.uncommitted_live_text.clear();
+            return Ok(());
+        }
+
+        let segment_text = self.resolve_segment_transcript(segment, gpu_ready);
         let combined_transcript =
             join_session_transcript(&self.committed_session_text, &segment_text);
 
-        if combined_transcript.is_empty() && session.injected_buffer.is_empty() {
+        let buffer_empty = self
+            .active_session
+            .as_ref()
+            .is_none_or(|s| s.injected_buffer.is_empty());
+        if combined_transcript.is_empty() && buffer_empty {
             if let Some(s) = self.active_session.as_mut() {
                 s.segments_completed += 1;
             }
@@ -549,7 +696,8 @@ impl DictationController {
             return Ok(());
         }
 
-        let revision_outcome = self.compute_revision_outcome(&segment_text, &combined_transcript)?;
+        let revision_outcome =
+            self.compute_revision_outcome(&segment_text, &combined_transcript, gpu_ready);
         let target_text = match revision_outcome {
             RevisionOutput::Clear => String::new(),
             RevisionOutput::Text(revised) => {
@@ -567,57 +715,178 @@ impl DictationController {
                 s.segments_completed += 1;
             }
         }
+        self.last_activity_at = Instant::now();
         Ok(())
     }
 
-    fn resolve_segment_transcript(&self, segment: &Segment) -> Result<String, ControllerError> {
+    fn resolve_segment_transcript(&mut self, segment: &Segment, gpu_ready: bool) -> String {
         let draft = if !segment.live_stream_text.is_empty() {
-            segment.live_stream_text.as_str()
+            segment.live_stream_text.clone()
         } else {
-            self.uncommitted_live_text.as_str()
+            self.uncommitted_live_text.clone()
         };
 
-        if let Some(second_pass) = self.backend.second_pass_asr() {
-            if !segment.audio_pcm_16k.is_empty() {
-                let draft_hint = (!draft.is_empty()).then_some(draft);
-                let recognized = second_pass.transcribe_segment(
-                    &segment.audio_pcm_16k,
-                    &self.config.personal_vocabulary,
-                    draft_hint,
-                )?;
-                return Ok(recognized);
+        if gpu_ready {
+            if let Some(second_pass) = self.backend.second_pass_asr() {
+                if !segment.audio_pcm_16k.is_empty() {
+                    let draft_hint = (!draft.is_empty()).then_some(draft.as_str());
+                    match second_pass.transcribe_segment(
+                        &segment.audio_pcm_16k,
+                        &self.config.personal_vocabulary,
+                        draft_hint,
+                    ) {
+                        Ok(recognized) => return recognized,
+                        Err(err) => {
+                            self.notify_gpu_degradation(&format!(
+                                "Second-pass ASR failed ({err}); continuing with Live Stream. Check config.toml."
+                            ));
+                        }
+                    }
+                }
             }
         }
 
-        Ok(draft.to_string())
+        draft
     }
 
     fn compute_revision_outcome(
-        &self,
+        &mut self,
         segment_text: &str,
         combined_transcript: &str,
-    ) -> Result<RevisionOutput, ControllerError> {
-        let raw_outcome = if let Some(engine) = self.backend.revision_engine() {
-            match engine.revise(combined_transcript, &self.config.personal_vocabulary)? {
-                RevisionOutput::Clear => RevisionOutput::Clear,
-                RevisionOutput::Text(text) => parse_revision_sentinel(&text),
+        gpu_ready: bool,
+    ) -> RevisionOutput {
+        let raw_outcome = if gpu_ready {
+            if let Some(engine) = self.backend.revision_engine() {
+                match engine.revise(combined_transcript, &self.config.personal_vocabulary) {
+                    Ok(RevisionOutput::Clear) => RevisionOutput::Clear,
+                    Ok(RevisionOutput::Text(text)) => parse_revision_sentinel(&text),
+                    Err(err) => {
+                        self.notify_gpu_degradation(&format!(
+                            "Revision engine failed ({err}); keeping Live Stream text. Check config.toml."
+                        ));
+                        parse_revision_sentinel(combined_transcript)
+                    }
+                }
+            } else {
+                parse_revision_sentinel(combined_transcript)
             }
         } else {
             parse_revision_sentinel(combined_transcript)
         };
 
         match raw_outcome {
-            RevisionOutput::Clear => Ok(RevisionOutput::Clear),
+            RevisionOutput::Clear => RevisionOutput::Clear,
             RevisionOutput::Text(text) => {
                 if is_session_clear_self_correction(segment_text)
                     || is_session_clear_self_correction(combined_transcript)
                 {
-                    Ok(RevisionOutput::Clear)
+                    RevisionOutput::Clear
                 } else {
-                    Ok(RevisionOutput::Text(text))
+                    RevisionOutput::Text(text)
                 }
             }
         }
+    }
+
+    fn has_gpu_stages(&self) -> bool {
+        self.backend.second_pass_asr().is_some() || self.backend.revision_engine().is_some()
+    }
+
+    fn trigger_background_gpu_reload(&mut self) {
+        self.reap_finished_gpu_reload();
+        if !self.has_gpu_stages() || self.gpu_reload_task.is_some() {
+            return;
+        }
+        if self.backend.gpu_lifecycle().is_loaded() {
+            return;
+        }
+        let task = GpuReloadTask::spawn(
+            Arc::clone(&self.backend),
+            self.config.personal_vocabulary.clone(),
+        );
+        self.gpu_reload_task = Some(task);
+    }
+
+    fn reap_finished_gpu_reload(&mut self) {
+        let done = self
+            .gpu_reload_task
+            .as_ref()
+            .is_some_and(GpuReloadTask::is_finished);
+        if !done {
+            return;
+        }
+        if let Some(task) = self.gpu_reload_task.take() {
+            match task.join() {
+                Ok(()) => {
+                    self.last_gpu_warning = None;
+                }
+                Err(err) => {
+                    self.session_gpu_degraded = true;
+                    self.notify_gpu_degradation(&format!(
+                        "GPU models unavailable ({err}); Live Stream continues. Check [models] in config.toml."
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Awaits any in-flight background GPU reload before Stage-2 / Stage-3 inference.
+    /// Returns `true` if GPU stages are loaded and ready, or `false` to degrade cleanly to Live Stream.
+    fn ensure_gpu_ready_for_revision(&mut self) -> bool {
+        if !self.has_gpu_stages() {
+            return false;
+        }
+
+        if let Some(task) = self.gpu_reload_task.take() {
+            match task.join() {
+                Ok(()) => {
+                    self.last_gpu_warning = None;
+                    self.session_gpu_degraded = false;
+                    return self.backend.gpu_lifecycle().is_loaded();
+                }
+                Err(err) => {
+                    self.session_gpu_degraded = true;
+                    self.notify_gpu_degradation(&format!(
+                        "GPU models unavailable ({err}); Live Stream continues. Check [models] in config.toml."
+                    ));
+                    return false;
+                }
+            }
+        }
+
+        if self.session_gpu_degraded {
+            return false;
+        }
+
+        if self.backend.gpu_lifecycle().is_loaded() {
+            return true;
+        }
+
+        // Synchronous fallback load if GPU was unloaded outside start_session().
+        match self.backend.gpu_lifecycle().load() {
+            Ok(()) => {
+                if let Some(revision) = self.backend.revision_engine() {
+                    let _ = revision.warm_system_prompt(&self.config.personal_vocabulary);
+                }
+                self.last_gpu_warning = None;
+                self.backend.gpu_lifecycle().is_loaded()
+            }
+            Err(err) => {
+                self.session_gpu_degraded = true;
+                self.notify_gpu_degradation(&format!(
+                    "GPU models unavailable ({err}); Live Stream continues. Check [models] in config.toml."
+                ));
+                false
+            }
+        }
+    }
+
+    fn notify_gpu_degradation(&mut self, message: &str) {
+        if self.last_gpu_warning.as_deref() == Some(message) {
+            return;
+        }
+        self.last_gpu_warning = Some(message.to_string());
+        self.host.notify_tray("FlowASR GPU Notice", message);
     }
 
     /// Applies the minimal-diff Backspaces + replacement suffix against the current `InjectedBuffer`.
@@ -702,6 +971,14 @@ impl DictationController {
             session.safety_guard_tripped = true;
         }
         let _ = self.host.set_safety_guard_active(false);
+    }
+}
+
+impl Drop for DictationController {
+    fn drop(&mut self) {
+        if let Some(task) = self.gpu_reload_task.take() {
+            let _ = task.join();
+        }
     }
 }
 

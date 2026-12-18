@@ -192,4 +192,22 @@ pub trait InferenceBackend: Send + Sync {
     fn second_pass_asr(&self) -> Option<&dyn SecondPassAsr>;
     fn revision_engine(&self) -> Option<&dyn RevisionEngine>;
     fn gpu_lifecycle(&self) -> &dyn GpuLifecycle;
+
+    /// Optional lifecycle hook for `MemoryMode::FullUnload`: unloads Stage-1 Streaming ASR
+    /// weights in addition to GPU models. Defaults to a no-op for stateless backends.
+    fn unload_streaming_asr(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    /// Returns whether Stage-1 Streaming ASR weights are currently resident in memory.
+    /// Defaults to `true` for always-ready or test backends.
+    fn is_streaming_asr_loaded(&self) -> bool {
+        true
+    }
+
+    /// Optional startup diagnostics (e.g. missing local model files or unavailable Vulkan GPU)
+    /// surfaced via `DesktopHost::notify_tray` when initializing `DictationController`.
+    fn startup_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

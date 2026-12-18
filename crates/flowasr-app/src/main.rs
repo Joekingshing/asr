@@ -59,12 +59,23 @@ fn main() -> ExitCode {
     };
 
     if cli.check_config {
+        let zipformer =
+            flowasr_app::pipeline::resolve_model_path(&config.models.streaming_zipformer_dir, Some(&config_path));
+        let asr =
+            flowasr_app::pipeline::resolve_model_path(&config.models.second_pass_asr_model, Some(&config_path));
+        let rev =
+            flowasr_app::pipeline::resolve_model_path(&config.models.revision_model, Some(&config_path));
         println!(
-            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} typing_pace_ms={} shift_enter_newlines={} path={}",
+            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} typing_pace_ms={} shift_enter_newlines={} memory_mode={:?} gpu_idle_unload_secs={} models=(zipformer:{}, asr:{}, revision:{}) path={}",
             config.trigger_hotkey,
             config.trigger_mode,
             config.typing_pace_ms,
             config.shift_enter_newlines,
+            config.memory_mode,
+            config.gpu_idle_unload_secs,
+            if zipformer.is_dir() { "found" } else { "missing" },
+            if asr.is_file() { "found" } else { "missing" },
+            if rev.is_file() { "found" } else { "missing" },
             config_path.display()
         );
         return ExitCode::SUCCESS;
@@ -89,8 +100,8 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn run_windows_app(config: AppConfig, config_path: PathBuf) -> Result<(), String> {
+    use flowasr_app::LocalPipelineBackend;
     use flowasr_core::domain::SessionPhase;
-    use flowasr_core::placeholder::PlaceholderInferenceBackend;
     use flowasr_core::session::DictationController;
     use flowasr_core::traits::DesktopHost;
     use flowasr_win32::{
@@ -115,7 +126,7 @@ fn run_windows_app(config: AppConfig, config_path: PathBuf) -> Result<(), String
     let initial_hotkey = config.trigger_hotkey.clone();
     let (host, event_rx, tray) =
         Win32DesktopHost::start(initial_hotkey).map_err(|e| e.to_string())?;
-    let backend = Arc::new(PlaceholderInferenceBackend::default());
+    let backend = Arc::new(LocalPipelineBackend::from_config(&config, Some(&config_path)));
 
     let host_for_worker = Arc::clone(&host);
     let worker = thread::Builder::new()
@@ -156,6 +167,8 @@ fn run_windows_app(config: AppConfig, config_path: PathBuf) -> Result<(), String
                     if let Err(err) = controller.pump_audio() {
                         host_for_worker.notify_tray("FlowASR Error", &err.to_string());
                     }
+                } else if let Err(err) = controller.tick_idle_lifecycle() {
+                    host_for_worker.notify_tray("FlowASR Memory", &err.to_string());
                 }
             }
 

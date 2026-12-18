@@ -218,6 +218,7 @@ impl StreamingAsrFactory for StreamingZipformerFactory {
 struct StreamingZipformerStream {
     engine: Arc<ZipformerEngine>,
     vad: PauseSegmentDetector,
+    pause_silence_ms: u64,
     fbank: OnlineFbank,
     next_frame_cursor: usize,
     encoder_states: Vec<OnnxTensor>,
@@ -230,12 +231,14 @@ struct StreamingZipformerStream {
 
 impl StreamingZipformerStream {
     fn new(engine: Arc<ZipformerEngine>, vad_config: VadConfig) -> Self {
+        let pause_silence_ms = vad_config.pause_silence_ms;
         let encoder_states = engine.meta.initial_encoder_states();
         let hyp = vec![0i64; engine.meta.context_size];
         let decoder_out = engine.initial_decoder_out.clone();
         Self {
             engine,
             vad: PauseSegmentDetector::new(vad_config),
+            pause_silence_ms,
             fbank: OnlineFbank::new(FbankConfig::default()),
             next_frame_cursor: 0,
             encoder_states,
@@ -352,9 +355,12 @@ impl StreamingAsr for StreamingZipformerStream {
         let mut live_stream_delta = self.decode_ready_windows()?;
 
         let completed_segment = if let Some(seg_audio) = vad_update.completed_segment {
-            // Flush any remaining right-context syllables before closing this pause-delimited Segment.
-            let tail_delta = self.flush_tail_frames()?;
-            live_stream_delta.push_str(&tail_delta);
+            // Standard pause VAD (~800 ms) already fed >= 500 ms of real silence through Fbank
+            // and Zipformer right-context windows; only pad zeros when pause_silence_ms < 500 ms.
+            if self.pause_silence_ms < 500 {
+                let tail_delta = self.flush_tail_frames()?;
+                live_stream_delta.push_str(&tail_delta);
+            }
 
             let live_stream_text = self.emitted_segment_text.clone();
             self.fallback_segment_index = seg_audio.index + 1;
