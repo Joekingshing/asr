@@ -1,0 +1,97 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fast Wave32 Q4_K single-token (M = 1) matrix-vector multiply for RDNA 3 (gfx1103):
+//   Y[row] = sum_{k=0..K-1} X[k] * dequant_q4k(W[row, k])
+// 4 Wave32 subgroups (128 threads) compute 4 output rows per workgroup with 100% coalesced
+// 128-byte Q4_K loads, 128-bit vec4 activation loads, and zero workgroup barriers.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N;
+} pc;
+
+uint scale_byte(uint s0, uint s1, uint s2, uint idx) {
+    uint word = (idx < 4u) ? s0 : ((idx < 8u) ? s1 : s2);
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void unpack_scale_min(uint j, uint s0, uint s1, uint s2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = scale_byte(s0, s1, s2, j) & 63u;
+        mn = scale_byte(s0, s1, s2, j + 4u) & 63u;
+    } else {
+        uint b_hi = scale_byte(s0, s1, s2, j + 4u);
+        uint b_sc = scale_byte(s0, s1, s2, j - 4u);
+        uint b_m  = scale_byte(s0, s1, s2, j);
+        sc = (b_hi & 0x0Fu) | ((b_sc >> 6u) << 4u);
+        mn = (b_hi >> 4u)   | ((b_m  >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint sg   = gl_SubgroupID;           // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint row  = gl_WorkGroupID.x * 4u + sg;
+    if (row >= pc.N) return;
+
+    uint c     = lane >> 3u; // 0..3 chunk of 64 elements
+    uint w_idx = lane & 7u;  // 0..7 uint word inside chunk's 32 bytes
+
+    uint num_blocks = pc.K >> 8u;
+    uint row_block_base = row * num_blocks;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < num_blocks; ++b) {
+        uint wbase = (row_block_base + b) * 36u;
+        vec2 dm = unpackHalf2x16(weights[wbase]);
+        uint s0 = weights[wbase + 1u];
+        uint s1 = weights[wbase + 2u];
+        uint s2 = weights[wbase + 3u];
+
+        uint sc1, m1, sc2, m2;
+        unpack_scale_min(c * 2u,      s0, s1, s2, sc1, m1);
+        unpack_scale_min(c * 2u + 1u, s0, s1, s2, sc2, m2);
+
+        float d1   = dm.x * float(sc1);
+        float min1 = dm.y * float(m1);
+        float d2   = dm.x * float(sc2);
+        float min2 = dm.y * float(m2);
+
+        uint qword = weights[wbase + 4u + c * 8u + w_idx];
+        uint x4_off = b * 64u + c * 16u + w_idx;
+        vec4 x_lo = x4[x4_off];
+        vec4 x_hi = x4[x4_off + 8u];
+
+        vec4 q_lo = vec4(
+            float(qword & 0x0Fu),
+            float((qword >> 8u)  & 0x0Fu),
+            float((qword >> 16u) & 0x0Fu),
+            float((qword >> 24u) & 0x0Fu)
+        );
+        vec4 q_hi = vec4(
+            float((qword >> 4u)  & 0x0Fu),
+            float((qword >> 12u) & 0x0Fu),
+            float((qword >> 20u) & 0x0Fu),
+            float((qword >> 28u) & 0x0Fu)
+        );
+
+        float sum_lo   = dot(x_lo, q_lo);
+        float sum_x_lo = (x_lo.x + x_lo.y) + (x_lo.z + x_lo.w);
+        float sum_hi   = dot(x_hi, q_hi);
+        float sum_x_hi = (x_hi.x + x_hi.y) + (x_hi.z + x_hi.w);
+
+        acc += d1 * sum_lo - min1 * sum_x_lo + d2 * sum_hi - min2 * sum_x_hi;
+    }
+
+    float total = subgroupAdd(acc);
+    if (lane == 0u) {
+        y[row] = total;
+    }
+}
