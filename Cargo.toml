@@ -4,6 +4,7 @@ members = [
     "crates/flowasr-core",
     "crates/flowasr-win32",
     "crates/flowasr-app",
+    "crates/flowasr-vulkan",
 ]
 
 [workspace.package]
