@@ -106,7 +106,30 @@ impl Qwen3Tokenizer {
         let token_types: Vec<i32> = gguf
             .metadata("tokenizer.ggml.token_type")
             .and_then(GgufValue::as_i32_array)
-            .unwrap_or_else(|| vec![1; tokens.len()]);
+            .unwrap_or_else(|| {
+                tokens
+                    .iter()
+                    .map(|t| {
+                        if (t.starts_with("<|") && t.ends_with("|>"))
+                            || matches!(
+                                t.as_str(),
+                                "<think>"
+                                    | "</think>"
+                                    | "<asr_text>"
+                                    | "<non_speech>"
+                                    | "<tool_call>"
+                                    | "</tool_call>"
+                                    | "<tool_response>"
+                                    | "</tool_response>"
+                            )
+                        {
+                            TOKEN_TYPE_CONTROL
+                        } else {
+                            1
+                        }
+                    })
+                    .collect()
+            });
 
         let merges: Vec<String> = gguf
             .metadata("tokenizer.ggml.merges")
@@ -120,6 +143,7 @@ impl Qwen3Tokenizer {
 
         let eos_token_id = gguf
             .metadata("tokenizer.ggml.eos_token_id")
+            .or_else(|| gguf.metadata("qwen3asr.eos_token_id"))
             .and_then(GgufValue::as_u32)
             .unwrap_or(151645);
 

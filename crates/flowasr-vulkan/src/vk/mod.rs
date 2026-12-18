@@ -366,7 +366,6 @@ impl VulkanContext {
         if cooperative_matrix_wmma {
             enabled_extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
-
         let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_info)
             .enabled_extension_names(&enabled_extensions)

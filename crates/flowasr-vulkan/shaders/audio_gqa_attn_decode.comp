@@ -1,0 +1,87 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Wave32 FlashDecoding GQA Attention for M = 1, head_dim = 128:
+// 8 Wave32 subgroups (256 threads) per head scan KV cache positions in parallel (p = sg, sg+8, ...),
+// using 64-bit uvec2 KV loads (4 FP16s/lane) and 128-bit vec4 Q/Out loads, then merge online softmax
+// stats in LDS in 1 single barrier.
+// Dispatch: (n_heads, 1, 1), MUST be created with requiredSubgroupSize = 32.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(set = 0, binding = 1) readonly buffer KCache { uvec2 k_cache2[]; };
+layout(set = 0, binding = 2) readonly buffer VCache { uvec2 v_cache2[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { vec4 out4[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint n_kv_heads;
+    uint seq_len;
+    float scale;
+} pc;
+
+shared float s_m[8];
+shared float s_l[8];
+shared vec4  s_acc[8 * 32];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.n_heads) return;
+
+    uint sg = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31 (4 elements per lane -> 128 total)
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+    uint kv_u2_stride = pc.n_kv_heads * 32u;
+    uint kv_head_off = kv_h * 32u + lane;
+
+    vec4 qv = q4[h * 32u + lane];
+
+    float m_max = -3.402823466e+38;
+    float l_sum = 0.0;
+    vec4  acc = vec4(0.0);
+
+    for (uint p = sg; p < pc.seq_len; p += 8u) {
+        uint idx = p * kv_u2_stride + kv_head_off;
+        uvec2 kp = k_cache2[idx];
+        vec4 kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+        float score = subgroupAdd(dot(qv, kv)) * pc.scale;
+
+        float new_max = max(m_max, score);
+        float alpha = exp(m_max - new_max);
+        float beta  = exp(score - new_max);
+        l_sum = l_sum * alpha + beta;
+        m_max = new_max;
+
+        uvec2 vp = v_cache2[idx];
+        vec4 vv = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+        acc = acc * alpha + beta * vv;
+    }
+
+    if (lane == 0u) {
+        s_m[sg] = m_max;
+        s_l[sg] = l_sum;
+    }
+    s_acc[sg * 32u + lane] = acc;
+    barrier();
+
+    if (sg == 0u) {
+        float g_max = -3.402823466e+38;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (s_l[s] > 0.0) {
+                g_max = max(g_max, s_m[s]);
+            }
+        }
+
+        float total_l = 0.0;
+        vec4  total_acc = vec4(0.0);
+        for (uint s = 0u; s < 8u; ++s) {
+            if (s_l[s] > 0.0) {
+                float w = exp(s_m[s] - g_max);
+                total_l += s_l[s] * w;
+                total_acc += s_acc[s * 32u + lane] * w;
+            }
+        }
+        out4[h * 32u + lane] = total_acc / total_l;
+    }
+}

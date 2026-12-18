@@ -1,6 +1,8 @@
+pub mod audio_mel;
 pub mod gguf;
 pub mod kv_cache;
 pub mod qwen3;
+pub mod qwen3_asr;
 pub mod speculative;
 pub mod tokenizer;
 pub mod vk;
@@ -16,6 +18,7 @@ use crate::qwen3::{ForwardTimings, Qwen3GpuModel};
 use crate::speculative::SpeculativeConfig;
 use crate::tokenizer::{PersonalVocabulary, Qwen3Tokenizer};
 use crate::vk::{GpuDeviceInfo, VulkanContext};
+pub use qwen3_asr::{AsrConfig, AsrTimings, AsrTranscription, Qwen3AsrEngine};
 
 const REVISION_PROMPT_SUFFIX: &str =
     "</raw><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -116,9 +119,18 @@ impl Qwen3Engine {
     /// pre-computes + pins the initial system-prompt + Personal Vocabulary prefix KV cache if
     /// configured via `config.initial_vocab`.
     pub fn load(model_path: impl AsRef<Path>, config: EngineConfig) -> Result<Self> {
+        let ctx = VulkanContext::new()?;
+        Self::load_with_context(ctx, model_path, config)
+    }
+
+    /// Loads `Qwen3Engine` onto an existing shared `VulkanContext` (e.g. co-resident with `Qwen3AsrEngine`).
+    pub fn load_with_context(
+        ctx: Arc<VulkanContext>,
+        model_path: impl AsRef<Path>,
+        config: EngineConfig,
+    ) -> Result<Self> {
         let start = Instant::now();
         let path_buf = model_path.as_ref().to_path_buf();
-        let ctx = VulkanContext::new()?;
         let gguf = GgufFile::open(&path_buf)?;
         let hyperparams = gguf.qwen3_hyperparams()?;
         let tokenizer = Qwen3Tokenizer::from_gguf(&gguf)?;
@@ -146,6 +158,10 @@ impl Qwen3Engine {
         }
 
         Ok(engine)
+    }
+
+    pub fn context(&self) -> &Arc<VulkanContext> {
+        &self.ctx
     }
 
     /// Releases all GPU weight, KV cache, and scratch buffers from `DEVICE_LOCAL` VRAM.

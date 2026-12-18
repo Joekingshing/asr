@@ -1,0 +1,157 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Wave32 RDNA 3 WMMA GEMM for F16 weights:
+// Y[y_row_offset + m, n] = act(sum_{k=0..K-1} X[m, k] * W[n, k] + bias[n])
+// Tile: BM = 64, BN = 64, BK = 32, 4 Wave32 subgroups (128 threads) per workgroup.
+// Dispatch: (ceil(N/64), ceil(M/64), 1), MUST be created with requiredSubgroupSize = 32.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float16_t weights[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint y_row_offset;
+    uint flags; // bit 0 = has_bias, bit 1 = apply_gelu
+} pc;
+
+const uint STRIDE = 40u; // 32 + 8 padding (16-byte aligned, bank-conflict free)
+shared float16_t sA[64u * STRIDE];
+shared float16_t sB[64u * STRIDE];
+shared float sOut[4u * 256u];
+
+float gelu_exact(float v) {
+    float z = abs(v) * 0.7071067811865475;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float erfc_z = poly * exp(-z * z);
+    float erf_signed = (v >= 0.0) ? (1.0 - erfc_z) : (erfc_z - 1.0);
+    return 0.5 * v * (1.0 + erf_signed);
+}
+
+void main() {
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint m0 = gl_WorkGroupID.y * 64u;
+    if (m0 >= pc.M || n0 >= pc.N) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;              // 0..3
+    uint lane = gl_SubgroupInvocationID;  // 0..31
+    uint sg_m = sg >> 1u;                 // 0 or 1
+    uint sg_n = sg & 1u;                  // 0 or 1
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // 128 threads cooperatively load 64x32 = 2048 elements -> 2 threads per row, 16 elements/thread
+    uint row_local = tid >> 1u;          // 0..63
+    uint k_half = (tid & 1u) * 16u;      // 0 or 16
+    uint gm = m0 + row_local;
+    uint gn = n0 + row_local;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        // Load A tile [64, 32]
+        uint a_dst = row_local * STRIDE + k_half;
+        if (gm < pc.M) {
+            uint a_src = gm * pc.K + k0 + k_half;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint gk = k0 + k_half + j;
+                float val = (gk < pc.K) ? clamp(x[a_src + j], -65500.0, 65500.0) : 0.0;
+                sA[a_dst + j] = float16_t(val);
+            }
+        } else {
+            for (uint j = 0u; j < 16u; ++j) {
+                sA[a_dst + j] = float16_t(0.0);
+            }
+        }
+
+        // Load B tile [64, 32] (W[gn, gk])
+        uint b_dst = row_local * STRIDE + k_half;
+        if (gn < pc.N) {
+            uint b_src = gn * pc.K + k0 + k_half;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint gk = k0 + k_half + j;
+                sB[b_dst + j] = (gk < pc.K) ? weights[b_src + j] : float16_t(0.0);
+            }
+        } else {
+            for (uint j = 0u; j < 16u; ++j) {
+                sB[b_dst + j] = float16_t(0.0);
+            }
+        }
+
+        barrier();
+
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+
+            coopMatLoad(a0, sA, (sg_m * 32u) * STRIDE + kk, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sA, (sg_m * 32u + 16u) * STRIDE + kk, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, sB, (sg_n * 32u) * STRIDE + kk, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, sB, (sg_n * 32u + 16u) * STRIDE + kk, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+        }
+
+        barrier();
+    }
+
+    bool has_bias = (pc.flags & 1u) != 0u;
+    bool apply_gelu = (pc.flags & 2u) != 0u;
+    uint out_base = sg * 256u;
+
+    // Store each 16x16 accumulator sub-tile through subgroup scratch buffer
+    for (uint ti = 0u; ti < 4u; ++ti) {
+        uint sub_m = sg_m * 32u + ((ti >> 1u) * 16u);
+        uint sub_n = sg_n * 32u + ((ti & 1u) * 16u);
+        if (ti == 0u) {
+            coopMatStore(acc00, sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        } else if (ti == 1u) {
+            coopMatStore(acc01, sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        } else if (ti == 2u) {
+            coopMatStore(acc10, sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            coopMatStore(acc11, sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+
+        for (uint e = lane; e < 256u; e += 32u) {
+            uint lm = e >> 4u;
+            uint ln = e & 15u;
+            uint out_m = m0 + sub_m + lm;
+            uint out_n = n0 + sub_n + ln;
+            if (out_m < pc.M && out_n < pc.N) {
+                float val = sOut[out_base + e];
+                if (has_bias) {
+                    val += bias[out_n];
+                }
+                if (apply_gelu) {
+                    val = gelu_exact(val);
+                }
+                y[(pc.y_row_offset + out_m) * pc.N + out_n] = val;
+            }
+        }
+        subgroupMemoryBarrierShared();
+    }
+}

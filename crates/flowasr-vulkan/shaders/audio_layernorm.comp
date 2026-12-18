@@ -1,0 +1,63 @@
+#version 450
+
+// Exact LayerNorm: y[row, i] = ((x[row, i] - mean) * inv_std) * weight[i] + bias[i]
+// 1 workgroup (256 threads) per row.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer B { float b[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint dim;
+    uint n_rows;
+    float eps;
+} pc;
+
+shared float s_sum[256];
+shared float s_sq[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.n_rows) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.dim;
+
+    float sum = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        sum += x[base + i];
+    }
+    s_sum[tid] = sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+
+    float mean = s_sum[0] / float(pc.dim);
+
+    float var_sum = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float diff = x[base + i] - mean;
+        var_sum += diff * diff;
+    }
+    s_sq[tid] = var_sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sq[tid] += s_sq[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_std = inversesqrt(s_sq[0] / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        y[base + i] = (x[base + i] - mean) * inv_std * w[i] + b[i];
+    }
+}
