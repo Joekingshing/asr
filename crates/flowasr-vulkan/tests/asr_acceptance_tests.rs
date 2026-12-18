@@ -39,7 +39,7 @@ fn radeon_780m_qwen3_asr_coresident_with_1_7b_vram_lifecycle() {
     assert_eq!(dev.vendor_id, 0x1002, "expected AMD Radeon GPU");
     assert!(dev.api_version >= (1, 3, 0), "expected Vulkan 1.3+");
     assert!(
-        dev.cooperative_matrix_supported,
+        dev.cooperative_matrix_wmma,
         "expected VK_KHR_cooperative_matrix on Radeon 780M"
     );
 

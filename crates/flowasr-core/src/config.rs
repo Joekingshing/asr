@@ -201,6 +201,45 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
         })
     }
 
+    /// Updates `trigger_hotkey` in `config.toml` at `path`, preserving existing comments,
+    /// formatting, and all other fields. If `path` does not exist yet, creates a commented
+    /// default `config.toml` with the new Trigger Hotkey.
+    pub fn persist_trigger_hotkey(
+        path: &Path,
+        hotkey: &TriggerHotkey,
+    ) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+
+        let existing = if path.exists() {
+            fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?
+        } else {
+            Self::default_commented_toml().to_string()
+        };
+
+        let updated = update_top_level_toml_string(&existing, "trigger_hotkey", &hotkey.to_string());
+
+        // Validate that the updated file parses cleanly before overwriting disk.
+        let _: Self = toml::from_str(&updated).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+
+        fs::write(path, updated).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
     /// Resolves the default `config.toml` location:
     /// 1. `FLOWASR_CONFIG` environment variable if set.
     /// 2. `%APPDATA%\FlowASR\config.toml` on Windows if `APPDATA` is present.
@@ -218,4 +257,134 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
         }
         PathBuf::from("config.toml")
     }
+}
+
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn extract_inline_comment(value_and_comment: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let bytes = value_and_comment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => {
+                    // Preserve any spaces immediately preceding '#'.
+                    let mut start = i;
+                    while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
+                        start -= 1;
+                    }
+                    return &value_and_comment[start..];
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
+fn update_top_level_toml_string(content: &str, key: &str, new_value: &str) -> String {
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let formatted_value = format!("\"{}\"", escape_toml_basic_string(new_value));
+
+    let mut out = String::with_capacity(content.len() + formatted_value.len() + 32);
+    let mut replaced = false;
+    let mut in_table = false;
+    let mut in_multiline_double = false;
+    let mut in_multiline_single = false;
+
+    for raw_line in content.split_inclusive('\n') {
+        let (line_no_nl, nl) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        let trimmed = line_no_nl.trim_start();
+        let indent_len = line_no_nl.len() - trimmed.len();
+        let indent = &line_no_nl[..indent_len];
+
+        if !in_multiline_double && !in_multiline_single && !in_table {
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") || trimmed.starts_with("[[") {
+                if !replaced {
+                    out.push_str(&format!("{key} = {formatted_value}{line_ending}"));
+                    replaced = true;
+                }
+                in_table = true;
+                out.push_str(raw_line);
+                continue;
+            }
+
+            if !replaced && !trimmed.starts_with('#') {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    if lhs.trim() == key {
+                        let inline_comment = extract_inline_comment(rhs);
+                        out.push_str(&format!(
+                            "{indent}{key} = {formatted_value}{inline_comment}{nl}"
+                        ));
+                        replaced = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Track triple-quoted multiline strings so keys inside strings are never matched.
+        if !in_multiline_single {
+            let count = line_no_nl.matches("\"\"\"").count();
+            if count % 2 == 1 {
+                in_multiline_double = !in_multiline_double;
+            }
+        }
+        if !in_multiline_double {
+            let count = line_no_nl.matches("'''").count();
+            if count % 2 == 1 {
+                in_multiline_single = !in_multiline_single;
+            }
+        }
+
+        out.push_str(raw_line);
+    }
+
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(line_ending);
+        }
+        out.push_str(&format!("{key} = {formatted_value}{line_ending}"));
+    }
+
+    out
 }

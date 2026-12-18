@@ -14,7 +14,15 @@ pub const SILU_MUL_SPV: &[u8] = include_bytes!("../../shaders/spv/silu_mul.spv")
 pub const RESIDUAL_ADD_SPV: &[u8] = include_bytes!("../../shaders/spv/residual_add.spv");
 pub const ARGMAX_SPV: &[u8] = include_bytes!("../../shaders/spv/argmax.spv");
 
-// Qwen3-ASR-0.6B Audio Encoder + Wave32 WMMA GEMM + Fast Decode Matvec shaders (#10)
+// Ticket #9: RDNA 3 VK_KHR_cooperative_matrix (Wave32 16x16x16 FP16->FP32) + fast Wave32 decode kernels
+pub const WMMA_Q4K_SPV: &[u8] = include_bytes!("../../shaders/spv/wmma_q4k.spv");
+pub const WMMA_Q6K_SPV: &[u8] = include_bytes!("../../shaders/spv/wmma_q6k.spv");
+pub const WMMA_F32_SPV: &[u8] = include_bytes!("../../shaders/spv/wmma_f32.spv");
+pub const WMMA_MATVEC_Q4K_SPV: &[u8] = include_bytes!("../../shaders/spv/wmma_matvec_q4k.spv");
+pub const WMMA_MATVEC_Q6K_SPV: &[u8] = include_bytes!("../../shaders/spv/wmma_matvec_q6k.spv");
+pub const WMMA_ARGMAX_BATCH_SPV: &[u8] = include_bytes!("../../shaders/spv/wmma_argmax_batch.spv");
+
+// Ticket #10: Qwen3-ASR-0.6B Audio Encoder + Wave32 WMMA GEMM + Fast Decode Matvec shaders
 pub const AUDIO_IM2COL_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_im2col.spv");
 pub const AUDIO_CONV_TO_TOKENS_SPV: &[u8] =
     include_bytes!("../../shaders/spv/audio_conv_to_tokens.spv");

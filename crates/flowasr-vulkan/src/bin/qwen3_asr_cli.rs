@@ -147,7 +147,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dev.api_version.0,
             dev.api_version.1,
             dev.api_version.2,
-            dev.cooperative_matrix_supported,
+            dev.cooperative_matrix_wmma,
             dev.device_local_heap_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         );
         println!(
@@ -206,7 +206,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dev.api_version.0,
         dev.api_version.1,
         dev.api_version.2,
-        dev.cooperative_matrix_supported,
+        dev.cooperative_matrix_wmma,
         dev.subgroup_size,
         dev.queue_family_index,
         dev.dedicated_compute_queue,

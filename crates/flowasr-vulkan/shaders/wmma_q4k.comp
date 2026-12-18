@@ -1,0 +1,202 @@
+#version 450
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// RDNA 3 (gfx1103) VK_KHR_cooperative_matrix Wave32 tiled GEMM for Q4_K weights:
+//   Y[m, n] = sum_{k=0..K-1} X[m, k] * dequant_q4k(W[n, k])
+// Requires Wave32 (requiredSubgroupSize = 32, REQUIRE_FULL_SUBGROUPS_BIT).
+// Tile: BM = 32 (skips second 16 rows when M <= 16), BN = 32, BK = 64 (1 Q4_K chunk).
+// 2 Wave32 subgroups (64 threads): subgroup 0 computes cols 0..15, subgroup 1 computes cols 16..31.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N;
+    uint M;
+} pc;
+
+// Stride 72 = 64 + 8 padding to eliminate LDS bank conflicts while keeping 16-byte alignment.
+const uint S_STRIDE = 72u;
+shared float16_t sA[32u * S_STRIDE];
+shared float16_t sB[32u * S_STRIDE];
+shared float     sC[2u * 256u];
+
+uint scale_byte(uint s0, uint s1, uint s2, uint idx) {
+    uint word = (idx < 4u) ? s0 : ((idx < 8u) ? s1 : s2);
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void unpack_scale_min(uint j, uint s0, uint s1, uint s2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = scale_byte(s0, s1, s2, j) & 63u;
+        mn = scale_byte(s0, s1, s2, j + 4u) & 63u;
+    } else {
+        uint b_hi = scale_byte(s0, s1, s2, j + 4u);
+        uint b_sc = scale_byte(s0, s1, s2, j - 4u);
+        uint b_m  = scale_byte(s0, s1, s2, j);
+        sc = (b_hi & 0x0Fu) | ((b_sc >> 6u) << 4u);
+        mn = (b_hi >> 4u)   | ((b_m  >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint n0 = gl_WorkGroupID.x * 32u;
+    uint m0 = gl_WorkGroupID.y * 32u;
+    if (n0 >= pc.N || m0 >= pc.M) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;           // 0 or 1
+    uint lane = gl_SubgroupInvocationID; // 0..31
+
+    bool has_m1 = (m0 + 16u) < pc.M;
+    uint num_blocks = pc.K >> 8u; // K / 256
+    uint k4 = pc.K >> 2u;
+
+    uint b_row  = tid >> 1u; // 0..31
+    uint b_half = tid & 1u;  // 0 or 1 (16 bytes of qs -> 16 lo + 16 hi elements)
+    uint g_row  = n0 + b_row;
+    bool valid_row = g_row < pc.N;
+    uint row_block_base = g_row * num_blocks;
+
+    uint a_col4     = tid & 15u; // 0..15 (vec4 index inside 64-element BK tile)
+    uint a_row_base = tid >> 4u; // 0..3
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint b = 0u; b < num_blocks; ++b) {
+        uint wbase = (row_block_base + b) * 36u;
+        vec2 dm = vec2(0.0);
+        uint s0 = 0u, s1 = 0u, s2 = 0u;
+        if (valid_row) {
+            dm = unpackHalf2x16(weights[wbase]);
+            s0 = weights[wbase + 1u];
+            s1 = weights[wbase + 2u];
+            s2 = weights[wbase + 3u];
+        }
+
+        for (uint c = 0u; c < 4u; ++c) {
+            // 1. Dequantize 32x64 tile of Q4_K weights into sB[row][k]
+            uint dst_lo = b_row * S_STRIDE + b_half * 16u;
+            uint dst_hi = dst_lo + 32u;
+            if (valid_row) {
+                uint sc1, m1, sc2, m2;
+                unpack_scale_min(c * 2u,      s0, s1, s2, sc1, m1);
+                unpack_scale_min(c * 2u + 1u, s0, s1, s2, sc2, m2);
+                float d1   = dm.x * float(sc1);
+                float min1 = dm.y * float(m1);
+                float d2   = dm.x * float(sc2);
+                float min2 = dm.y * float(m2);
+
+                uint q_off = wbase + 4u + c * 8u + b_half * 4u;
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint qw = weights[q_off + w];
+                    uint b0 = (qw)        & 0xFFu;
+                    uint b1 = (qw >> 8u)  & 0xFFu;
+                    uint b2 = (qw >> 16u) & 0xFFu;
+                    uint b3 = (qw >> 24u) & 0xFFu;
+
+                    uint o_lo = dst_lo + w * 4u;
+                    sB[o_lo + 0u] = float16_t(d1 * float(b0 & 0x0Fu) - min1);
+                    sB[o_lo + 1u] = float16_t(d1 * float(b1 & 0x0Fu) - min1);
+                    sB[o_lo + 2u] = float16_t(d1 * float(b2 & 0x0Fu) - min1);
+                    sB[o_lo + 3u] = float16_t(d1 * float(b3 & 0x0Fu) - min1);
+
+                    uint o_hi = dst_hi + w * 4u;
+                    sB[o_hi + 0u] = float16_t(d2 * float(b0 >> 4u) - min2);
+                    sB[o_hi + 1u] = float16_t(d2 * float(b1 >> 4u) - min2);
+                    sB[o_hi + 2u] = float16_t(d2 * float(b2 >> 4u) - min2);
+                    sB[o_hi + 3u] = float16_t(d2 * float(b3 >> 4u) - min2);
+                }
+            } else {
+                for (uint i = 0u; i < 16u; ++i) {
+                    sB[dst_lo + i] = float16_t(0.0);
+                    sB[dst_hi + i] = float16_t(0.0);
+                }
+            }
+
+            // 2. Load BMx64 tile of activations X into sA[m][k] as FP16
+            uint k_base4 = (b * 64u) + (c * 16u) + a_col4;
+            for (uint r = a_row_base; r < 16u; r += 4u) {
+                uint gm = m0 + r;
+                uint s_off = r * S_STRIDE + a_col4 * 4u;
+                vec4 v = (gm < pc.M) ? x4[gm * k4 + k_base4] : vec4(0.0);
+                sA[s_off + 0u] = float16_t(v.x);
+                sA[s_off + 1u] = float16_t(v.y);
+                sA[s_off + 2u] = float16_t(v.z);
+                sA[s_off + 3u] = float16_t(v.w);
+            }
+            if (has_m1) {
+                for (uint r = 16u + a_row_base; r < 32u; r += 4u) {
+                    uint gm = m0 + r;
+                    uint s_off = r * S_STRIDE + a_col4 * 4u;
+                    vec4 v = (gm < pc.M) ? x4[gm * k4 + k_base4] : vec4(0.0);
+                    sA[s_off + 0u] = float16_t(v.x);
+                    sA[s_off + 1u] = float16_t(v.y);
+                    sA[s_off + 2u] = float16_t(v.z);
+                    sA[s_off + 3u] = float16_t(v.w);
+                }
+            }
+
+            barrier();
+
+            // 3. Execute 4 WMMA 16x16x16 FP16->FP32 matrix multiply-accumulates per subgroup
+            uint b_sg_base = (sg * 16u) * S_STRIDE;
+            for (uint kk = 0u; kk < 64u; kk += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, sB, b_sg_base + kk, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+                coopMatLoad(matA0, sA, kk, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                acc0 = coopMatMulAdd(matA0, matB, acc0);
+
+                if (has_m1) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+                    coopMatLoad(matA1, sA, 16u * S_STRIDE + kk, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    acc1 = coopMatMulAdd(matA1, matB, acc1);
+                }
+            }
+
+            barrier();
+        }
+    }
+
+    // 4. Bounds-checked store via per-subgroup shared float buffer
+    uint c_base = sg * 256u;
+    coopMatStore(acc0, sC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupBarrier();
+    for (uint idx = lane; idx < 256u; idx += 32u) {
+        uint r   = idx >> 4u;
+        uint col = idx & 15u;
+        uint gm  = m0 + r;
+        uint gn  = n0 + sg * 16u + col;
+        if (gm < pc.M && gn < pc.N) {
+            y[gm * pc.N + gn] = sC[c_base + idx];
+        }
+    }
+
+    if (has_m1) {
+        subgroupBarrier();
+        coopMatStore(acc1, sC, c_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        for (uint idx = lane; idx < 256u; idx += 32u) {
+            uint r   = idx >> 4u;
+            uint col = idx & 15u;
+            uint gm  = m0 + 16u + r;
+            uint gn  = n0 + sg * 16u + col;
+            if (gm < pc.M && gn < pc.N) {
+                y[gm * pc.N + gn] = sC[c_base + idx];
+            }
+        }
+    }
+}

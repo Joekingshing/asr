@@ -125,33 +125,51 @@ impl PacedInjector {
     }
 
     /// Dispatches planned batches via a custom sink (used both by Win32 `SendInput` and tests),
-    /// checking `cancel_flag` before every batch and sleeping `pace` between batches.
-    pub fn dispatch_batches<F>(
+    /// checking `cancel_flag` before every individual batch and sleeping `pace` between batches.
+    /// On error, returns `(completed_batches, error)` so callers can keep `InjectedBuffer` exact.
+    pub fn dispatch_batches_with_progress<F>(
         batches: &[InputBatch],
         pace: Duration,
         cancel_flag: &AtomicBool,
         mut send_batch: F,
-    ) -> Result<usize, HostError>
+    ) -> Result<usize, (usize, HostError)>
     where
         F: FnMut(&InputBatch) -> Result<(), HostError>,
     {
         let mut completed = 0usize;
         for (idx, batch) in batches.iter().enumerate() {
             if cancel_flag.load(Ordering::Acquire) {
-                return Err(HostError::AbortedBySafetyGuard);
+                return Err((completed, HostError::AbortedBySafetyGuard));
             }
-            send_batch(batch)?;
+            if let Err(err) = send_batch(batch) {
+                return Err((completed, err));
+            }
             completed += 1;
 
             let has_more = idx + 1 < batches.len();
             if has_more && !pace.is_zero() {
                 std::thread::sleep(pace);
                 if cancel_flag.load(Ordering::Acquire) {
-                    return Err(HostError::AbortedBySafetyGuard);
+                    return Err((completed, HostError::AbortedBySafetyGuard));
                 }
             }
         }
         Ok(completed)
+    }
+
+    /// Dispatches planned batches via a custom sink (used both by Win32 `SendInput` and tests),
+    /// checking `cancel_flag` before every batch and sleeping `pace` between batches.
+    pub fn dispatch_batches<F>(
+        batches: &[InputBatch],
+        pace: Duration,
+        cancel_flag: &AtomicBool,
+        send_batch: F,
+    ) -> Result<usize, HostError>
+    where
+        F: FnMut(&InputBatch) -> Result<(), HostError>,
+    {
+        Self::dispatch_batches_with_progress(batches, pace, cancel_flag, send_batch)
+            .map_err(|(_, err)| err)
     }
 
     #[cfg(windows)]
@@ -162,8 +180,20 @@ impl PacedInjector {
         shift_enter_newlines: bool,
         cancel_flag: &AtomicBool,
     ) -> Result<usize, HostError> {
+        self.inject_text_paced_with_progress(text, pace, shift_enter_newlines, cancel_flag)
+            .map_err(|(_, err)| err)
+    }
+
+    #[cfg(windows)]
+    pub fn inject_text_paced_with_progress(
+        &self,
+        text: &str,
+        pace: Duration,
+        shift_enter_newlines: bool,
+        cancel_flag: &AtomicBool,
+    ) -> Result<usize, (usize, HostError)> {
         let batches = plan_text_batches(text, shift_enter_newlines);
-        Self::dispatch_batches(&batches, pace, cancel_flag, send_batch_win32)
+        Self::dispatch_batches_with_progress(&batches, pace, cancel_flag, send_batch_win32)
     }
 
     #[cfg(windows)]
@@ -173,8 +203,19 @@ impl PacedInjector {
         pace: Duration,
         cancel_flag: &AtomicBool,
     ) -> Result<usize, HostError> {
+        self.send_backspaces_paced_with_progress(count, pace, cancel_flag)
+            .map_err(|(_, err)| err)
+    }
+
+    #[cfg(windows)]
+    pub fn send_backspaces_paced_with_progress(
+        &self,
+        count: usize,
+        pace: Duration,
+        cancel_flag: &AtomicBool,
+    ) -> Result<usize, (usize, HostError)> {
         let batches = plan_backspace_batches(count);
-        Self::dispatch_batches(&batches, pace, cancel_flag, send_batch_win32)
+        Self::dispatch_batches_with_progress(&batches, pace, cancel_flag, send_batch_win32)
     }
 }
 

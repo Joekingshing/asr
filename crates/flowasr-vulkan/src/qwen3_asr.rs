@@ -536,7 +536,7 @@ struct Qwen3AsrGpuModel {
 
 impl Qwen3AsrGpuModel {
     fn load(ctx: Arc<VulkanContext>, gguf: &GgufFile, max_seq_len: usize) -> Result<Self> {
-        if !ctx.device_info.cooperative_matrix_supported {
+        if !ctx.device_info.cooperative_matrix_wmma {
             return Err(VulkanEngineError::Vulkan(
                 "Qwen3-ASR GPU engine requires VK_KHR_cooperative_matrix + Wave32 subgroup control"
                     .into(),

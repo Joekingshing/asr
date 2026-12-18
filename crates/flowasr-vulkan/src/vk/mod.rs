@@ -26,7 +26,10 @@ pub struct GpuDeviceInfo {
     pub subgroup_size: u32,
     pub queue_family_index: u32,
     pub dedicated_compute_queue: bool,
-    pub cooperative_matrix_supported: bool,
+    /// True when Vulkan 1.3 subgroup size control supports forcing Wave32 compute shaders.
+    pub supports_wave32_control: bool,
+    /// True when RDNA 3 `VK_KHR_cooperative_matrix` 16x16x16 FP16->FP32 subgroup WMMA is enabled.
+    pub cooperative_matrix_wmma: bool,
 }
 
 pub struct ComputePipeline {
@@ -260,9 +263,23 @@ impl VulkanContext {
             ));
         };
 
-        // Query properties, subgroup info, and supported Vulkan 1.1/1.2 features
+        // Query properties, subgroup info, and supported Vulkan 1.1/1.2/1.3 + cooperative matrix features
+        let dev_exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .unwrap_or_default();
+        let has_coop_ext = dev_exts.iter().any(|ext| {
+            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+            name == ash::khr::cooperative_matrix::NAME
+        });
+
+        let base_props = unsafe { instance.get_physical_device_properties(physical_device) };
+        let is_vk13 = base_props.api_version >= vk::make_api_version(0, 1, 3, 0);
+
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut vk13_props = vk::PhysicalDeviceVulkan13Properties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+        if is_vk13 {
+            props2 = props2.push_next(&mut vk13_props);
+        }
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
         let props = props2.properties;
 
@@ -270,18 +287,12 @@ impl VulkanContext {
         let mut supported_vk12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut supported_vk13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut supported_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
-
-        let exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
-            .unwrap_or_default();
-        let has_coop_ext = exts.iter().any(|ext| {
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name == ash::khr::cooperative_matrix::NAME
-        });
-
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut supported_vk11)
-            .push_next(&mut supported_vk12)
-            .push_next(&mut supported_vk13);
+            .push_next(&mut supported_vk12);
+        if is_vk13 {
+            features2 = features2.push_next(&mut supported_vk13);
+        }
         if has_coop_ext {
             features2 = features2.push_next(&mut supported_coop);
         }
@@ -294,19 +305,55 @@ impl VulkanContext {
             ));
         }
 
-        let enable_subgroup_ctrl = supported_vk13.subgroup_size_control == vk::TRUE;
-        let cooperative_matrix_supported =
-            has_coop_ext && supported_coop.cooperative_matrix == vk::TRUE && enable_subgroup_ctrl;
+        let supports_wave32_control = is_vk13
+            && supported_vk13.subgroup_size_control == vk::TRUE
+            && supported_vk13.compute_full_subgroups == vk::TRUE
+            && vk13_props.min_subgroup_size <= 32
+            && vk13_props.max_subgroup_size >= 32
+            && vk13_props
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE);
 
-        let mut enable_vk11 =
-            vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let has_wmma_16x16x16_f16_f32 = if has_coop_ext && supported_coop.cooperative_matrix == vk::TRUE {
+            let coop_instance = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+            unsafe { coop_instance.get_physical_device_cooperative_matrix_properties(physical_device) }
+                .unwrap_or_default()
+                .iter()
+                .any(|p| {
+                    p.m_size == 16
+                        && p.n_size == 16
+                        && p.k_size == 16
+                        && p.a_type == vk::ComponentTypeKHR::FLOAT16
+                        && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                        && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                        && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                        && p.scope == vk::ScopeKHR::SUBGROUP
+                })
+        } else {
+            false
+        };
+
+        let cooperative_matrix_wmma = has_wmma_16x16x16_f16_f32
+            && supports_wave32_control
+            && supported_vk12.shader_float16 == vk::TRUE
+            && supported_vk12.vulkan_memory_model == vk::TRUE;
+
+        let mut enable_vk11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(true)
+            .uniform_and_storage_buffer16_bit_access(
+                supported_vk11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+            );
         let mut enable_vk12 = vk::PhysicalDeviceVulkan12Features::default()
             .storage_buffer8_bit_access(supported_vk12.storage_buffer8_bit_access == vk::TRUE)
             .shader_float16(supported_vk12.shader_float16 == vk::TRUE)
-            .shader_int8(supported_vk12.shader_int8 == vk::TRUE);
+            .shader_int8(supported_vk12.shader_int8 == vk::TRUE)
+            .vulkan_memory_model(supported_vk12.vulkan_memory_model == vk::TRUE)
+            .vulkan_memory_model_device_scope(
+                supported_vk12.vulkan_memory_model_device_scope == vk::TRUE,
+            );
         let mut enable_vk13 = vk::PhysicalDeviceVulkan13Features::default()
-            .subgroup_size_control(enable_subgroup_ctrl)
-            .compute_full_subgroups(supported_vk13.compute_full_subgroups == vk::TRUE);
+            .subgroup_size_control(supports_wave32_control)
+            .compute_full_subgroups(supports_wave32_control);
         let mut enable_coop =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
 
@@ -316,7 +363,7 @@ impl VulkanContext {
             .queue_priorities(&queue_priorities)];
 
         let mut enabled_extensions = vec![ash::khr::push_descriptor::NAME.as_ptr()];
-        if cooperative_matrix_supported {
+        if cooperative_matrix_wmma {
             enabled_extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
         let mut device_create_info = vk::DeviceCreateInfo::default()
@@ -324,10 +371,10 @@ impl VulkanContext {
             .enabled_extension_names(&enabled_extensions)
             .push_next(&mut enable_vk11)
             .push_next(&mut enable_vk12);
-        if enable_subgroup_ctrl {
+        if is_vk13 {
             device_create_info = device_create_info.push_next(&mut enable_vk13);
         }
-        if cooperative_matrix_supported {
+        if cooperative_matrix_wmma {
             device_create_info = device_create_info.push_next(&mut enable_coop);
         }
 
@@ -388,7 +435,8 @@ impl VulkanContext {
             subgroup_size: subgroup_props.subgroup_size,
             queue_family_index,
             dedicated_compute_queue,
-            cooperative_matrix_supported,
+            supports_wave32_control,
+            cooperative_matrix_wmma,
         };
 
         Ok(Arc::new(Self {
@@ -552,19 +600,28 @@ impl VulkanContext {
         binding_count: u32,
         push_constant_size: u32,
     ) -> Result<ComputePipeline> {
-        self.create_compute_pipeline_with_subgroup(spv_bytes, binding_count, push_constant_size, None)
+        self.create_compute_pipeline_with_subgroup_size(
+            spv_bytes,
+            binding_count,
+            push_constant_size,
+            None,
+        )
     }
 
-    /// Creates a compute pipeline pinned to Wave32 (`requiredSubgroupSize = 32` +
-    /// `REQUIRE_FULL_SUBGROUPS`), required on AMD RDNA 3 (`gfx1103`) for `VK_KHR_cooperative_matrix`
-    /// and Wave32-specialized decode shaders.
+    /// Creates a compute pipeline explicitly pinned to Wave32 (`requiredSubgroupSize = 32` +
+    /// `REQUIRE_FULL_SUBGROUPS`) for RDNA 3 `VK_KHR_cooperative_matrix` (WMMA) and Wave32 kernels.
     pub fn create_compute_pipeline_wave32(
         self: &Arc<Self>,
         spv_bytes: &[u8],
         binding_count: u32,
         push_constant_size: u32,
     ) -> Result<ComputePipeline> {
-        self.create_compute_pipeline_with_subgroup(
+        if !self.device_info.supports_wave32_control {
+            return Err(VulkanEngineError::Vulkan(
+                "GPU does not support Wave32 subgroup size control".into(),
+            ));
+        }
+        self.create_compute_pipeline_with_subgroup_size(
             spv_bytes,
             binding_count,
             push_constant_size,
@@ -572,7 +629,7 @@ impl VulkanContext {
         )
     }
 
-    fn create_compute_pipeline_with_subgroup(
+    fn create_compute_pipeline_with_subgroup_size(
         self: &Arc<Self>,
         spv_bytes: &[u8],
         binding_count: u32,
@@ -631,13 +688,13 @@ impl VulkanContext {
         )?;
 
         let entry_name = CString::new("main").unwrap();
-        let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(required_subgroup_size.unwrap_or(32));
+        let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
         let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader_module)
             .name(&entry_name);
-        if required_subgroup_size.is_some() {
+        if let Some(sg_size) = required_subgroup_size {
+            req_sg_info = req_sg_info.required_subgroup_size(sg_size);
             stage_info = stage_info
                 .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
                 .push_next(&mut req_sg_info);
