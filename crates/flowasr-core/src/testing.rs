@@ -1,6 +1,7 @@
 use crate::domain::{
     CapsuleState, HookDecision, HostEvent, InjectedBuffer, KeyboardHookPolicy, PersonalVocabulary,
-    RevisionOutput, Segment, StreamingUpdate, TriggerHotkey, FLOWASR_INJECT_MAGIC,
+    RevisionOutput, SafetyGuardEvent, Segment, StreamingUpdate, TriggerHotkey,
+    FLOWASR_INJECT_MAGIC,
 };
 use crate::session::HostEventSource;
 use crate::traits::{
@@ -108,6 +109,9 @@ struct FakeHostState {
     hook_policy: KeyboardHookPolicy,
     session_active: bool,
     safety_guard_active: bool,
+    safety_guard_cancel: bool,
+    last_aborted_progress: Option<usize>,
+    mid_backspace_abort: Option<(usize, SafetyGuardEvent, Option<String>)>,
     auto_start: bool,
     capsule_history: Vec<CapsuleState>,
     notifications: Vec<(String, String)>,
@@ -132,6 +136,9 @@ impl FakeDesktopHost {
                 hook_policy: KeyboardHookPolicy::new(TriggerHotkey::default().primary_vk()),
                 session_active: false,
                 safety_guard_active: false,
+                safety_guard_cancel: false,
+                last_aborted_progress: None,
+                mid_backspace_abort: None,
                 auto_start: false,
                 capsule_history: Vec::new(),
                 notifications: Vec::new(),
@@ -162,6 +169,12 @@ impl FakeDesktopHost {
 
     pub fn input_box_snapshot(&self) -> SimulatedInputBox {
         self.state.lock().unwrap().input_box.clone()
+    }
+
+    /// Seeds text already present in the target input box before FlowASR begins typing
+    /// (or simulates user-typed text outside FlowASR's `InjectedBuffer`).
+    pub fn seed_existing_input_text(&self, text: &str) {
+        self.state.lock().unwrap().input_box.buffer.push_str(text);
     }
 
     pub fn is_audio_capture_stopped(&self) -> bool {
@@ -205,9 +218,54 @@ impl FakeDesktopHost {
             timestamp_ms,
         );
         if let Some(ev) = decision.event.clone() {
+            if matches!(
+                ev,
+                HostEvent::SafetyGuardTriggered(_) | HostEvent::CancelRequested
+            ) {
+                st.safety_guard_cancel = true;
+            }
             st.events.push_back(ev);
         }
         decision
+    }
+
+    /// Simulates a physical mouse click/wheel interaction (`WH_MOUSE_LL`).
+    /// Trips Safety Guard immediately when active, returning the queued event.
+    pub fn trigger_mouse_interaction(&self) -> Option<HostEvent> {
+        let mut st = self.state.lock().unwrap();
+        if !st.safety_guard_active {
+            return None;
+        }
+        st.safety_guard_cancel = true;
+        let ev = HostEvent::SafetyGuardTriggered(SafetyGuardEvent::MouseInteraction);
+        st.events.push_back(ev.clone());
+        Some(ev)
+    }
+
+    /// Simulates an active foreground-window focus change (`EVENT_SYSTEM_FOREGROUND`).
+    /// Trips Safety Guard immediately when active, returning the queued event.
+    pub fn trigger_foreground_window_change(&self) -> Option<HostEvent> {
+        let mut st = self.state.lock().unwrap();
+        if !st.safety_guard_active {
+            return None;
+        }
+        st.safety_guard_cancel = true;
+        let ev = HostEvent::SafetyGuardTriggered(SafetyGuardEvent::ForegroundWindowChanged);
+        st.events.push_back(ev.clone());
+        Some(ev)
+    }
+
+    /// Schedules a Safety Guard interruption right after `after_backspaces` Backspaces are sent
+    /// in the next `send_backspaces_paced` batch. If `user_typed_text` is provided, appends it
+    /// to the simulated input box at the exact moment of interruption.
+    pub fn schedule_mid_backspace_safety_guard(
+        &self,
+        after_backspaces: usize,
+        event: SafetyGuardEvent,
+        user_typed_text: Option<&str>,
+    ) {
+        self.state.lock().unwrap().mid_backspace_abort =
+            Some((after_backspaces, event, user_typed_text.map(str::to_string)));
     }
 
     pub fn push_host_event(&self, event: HostEvent) {
@@ -248,11 +306,21 @@ impl DesktopHost for FakeDesktopHost {
     }
 
     fn set_session_active(&self, active: bool) {
-        self.state.lock().unwrap().session_active = active;
+        let mut st = self.state.lock().unwrap();
+        st.session_active = active;
+        if active {
+            st.safety_guard_cancel = false;
+            st.last_aborted_progress = None;
+        }
     }
 
     fn set_safety_guard_active(&self, active: bool) -> Result<(), HostError> {
-        self.state.lock().unwrap().safety_guard_active = active;
+        let mut st = self.state.lock().unwrap();
+        if active {
+            st.safety_guard_cancel = false;
+            st.last_aborted_progress = None;
+        }
+        st.safety_guard_active = active;
         Ok(())
     }
 
@@ -271,12 +339,19 @@ impl DesktopHost for FakeDesktopHost {
         shift_enter_newlines: bool,
     ) -> Result<usize, HostError> {
         let mut st = self.state.lock().unwrap();
+        st.last_aborted_progress = None;
         let limit = st.abort_injection_after_chars;
         let mut injected = 0usize;
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
+            if st.safety_guard_cancel {
+                st.last_aborted_progress = Some(injected);
+                return Err(HostError::AbortedBySafetyGuard);
+            }
             if let Some(max) = limit {
                 if injected >= max {
+                    st.safety_guard_cancel = true;
+                    st.last_aborted_progress = Some(injected);
                     return Err(HostError::AbortedBySafetyGuard);
                 }
             }
@@ -296,11 +371,31 @@ impl DesktopHost for FakeDesktopHost {
 
     fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError> {
         let mut st = self.state.lock().unwrap();
+        st.last_aborted_progress = None;
         let limit = st.abort_injection_after_chars;
         let mut sent = 0usize;
         for _ in 0..count {
+            if st.safety_guard_cancel {
+                st.last_aborted_progress = Some(sent);
+                return Err(HostError::AbortedBySafetyGuard);
+            }
+            if let Some((after, _, _)) = st.mid_backspace_abort {
+                if sent >= after {
+                    if let Some((_, ev, user_text)) = st.mid_backspace_abort.take() {
+                        st.safety_guard_cancel = true;
+                        st.events.push_back(HostEvent::SafetyGuardTriggered(ev));
+                        if let Some(text) = user_text {
+                            st.input_box.buffer.push_str(&text);
+                        }
+                    }
+                    st.last_aborted_progress = Some(sent);
+                    return Err(HostError::AbortedBySafetyGuard);
+                }
+            }
             if let Some(max) = limit {
                 if sent >= max {
+                    st.safety_guard_cancel = true;
+                    st.last_aborted_progress = Some(sent);
                     return Err(HostError::AbortedBySafetyGuard);
                 }
             }
@@ -308,6 +403,10 @@ impl DesktopHost for FakeDesktopHost {
             sent += 1;
         }
         Ok(sent)
+    }
+
+    fn last_aborted_operation_progress(&self) -> Option<usize> {
+        self.state.lock().unwrap().last_aborted_progress
     }
 
     fn get_auto_start(&self) -> Result<bool, HostError> {

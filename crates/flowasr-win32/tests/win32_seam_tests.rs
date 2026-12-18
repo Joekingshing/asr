@@ -1,9 +1,15 @@
 use flowasr_core::domain::{
-    CapsuleState, FLOWASR_INJECT_MAGIC, VK_BACK_CODE, VK_RETURN_CODE, VK_SHIFT_CODE,
+    CapsuleState, HostEvent, SafetyGuardEvent, FLOWASR_INJECT_MAGIC, VK_BACK_CODE, VK_RETURN_CODE,
+    VK_SHIFT_CODE,
 };
 use flowasr_core::traits::HostError;
 use flowasr_win32::injector::{
     plan_backspace_batches, plan_text_batches, KeyEventKind, PacedInjector,
+};
+use flowasr_win32::safety_guard::{
+    is_safety_guard_mouse_message, SafetyGuardState, WM_LBUTTONDOWN_MSG, WM_MBUTTONDOWN_MSG,
+    WM_MOUSEHWHEEL_MSG, WM_MOUSEMOVE_MSG, WM_MOUSEWHEEL_MSG, WM_RBUTTONDOWN_MSG,
+    WM_XBUTTONDOWN_MSG,
 };
 use flowasr_win32::tray::tray_tooltip_for_capsule;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +137,82 @@ fn tray_tooltip_reflects_dictation_session_capsule_state() {
     assert!(tray_tooltip_for_capsule(&CapsuleState::Revising).contains("Revising"));
 }
 
+#[test]
+fn safety_guard_state_handles_mouse_wheel_foreground_change_loopback_and_mid_backspace_abort() {
+    // Only clicks and wheel interactions count as mouse Safety Guard triggers; passive hover does not.
+    assert!(!is_safety_guard_mouse_message(WM_MOUSEMOVE_MSG));
+    for msg in [
+        WM_LBUTTONDOWN_MSG,
+        WM_RBUTTONDOWN_MSG,
+        WM_MBUTTONDOWN_MSG,
+        WM_XBUTTONDOWN_MSG,
+        WM_MOUSEWHEEL_MSG,
+        WM_MOUSEHWHEEL_MSG,
+    ] {
+        assert!(
+            is_safety_guard_mouse_message(msg),
+            "expected mouse message 0x{msg:04X} to trigger Safety Guard"
+        );
+    }
+
+    let state = SafetyGuardState::new();
+    // Disarmed Safety Guard never trips on mouse or foreground events.
+    assert!(state.evaluate_mouse_event(WM_LBUTTONDOWN_MSG, 0).is_none());
+    assert!(state.evaluate_foreground_change(0x2222).is_none());
+
+    // Arm with baseline foreground window 0x1111.
+    state.arm(0x1111);
+    assert!(state.is_active());
+    assert!(!state.is_cancelled());
+
+    // Passive mouse move, magic-tagged loopback, and same foreground HWND do NOT trip.
+    assert!(state.evaluate_mouse_event(WM_MOUSEMOVE_MSG, 0).is_none());
+    assert!(state
+        .evaluate_mouse_event(WM_LBUTTONDOWN_MSG, FLOWASR_INJECT_MAGIC)
+        .is_none());
+    assert!(state.evaluate_foreground_change(0x1111).is_none());
+    assert!(!state.is_cancelled());
+
+    // Physical mouse click trips immediately, flips atomic cancel flag, and deduplicates repeat events.
+    assert_eq!(
+        state.evaluate_mouse_event(WM_LBUTTONDOWN_MSG, 0),
+        Some(HostEvent::SafetyGuardTriggered(
+            SafetyGuardEvent::MouseInteraction
+        ))
+    );
+    assert!(state.is_cancelled());
+    assert!(state.evaluate_mouse_event(WM_RBUTTONDOWN_MSG, 0).is_none());
+
+    // Re-arming for a new Dictation Session clears cancel flag and tracks new foreground HWND.
+    state.arm(0x3333);
+    assert!(!state.is_cancelled());
+
+    // Simulate foreground focus change mid-backspace-batch after 2 of 6 Backspaces!
+    let batches = plan_backspace_batches(6);
+    let mut delivered = 0usize;
+    let res = PacedInjector::dispatch_batches_with_progress(
+        &batches,
+        Duration::ZERO,
+        state.cancel_flag(),
+        |_batch| {
+            delivered += 1;
+            if delivered == 2 {
+                let ev = state.evaluate_foreground_change(0x4444);
+                assert_eq!(
+                    ev,
+                    Some(HostEvent::SafetyGuardTriggered(
+                        SafetyGuardEvent::ForegroundWindowChanged
+                    ))
+                );
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(res, Err((2, HostError::AbortedBySafetyGuard))));
+    assert_eq!(delivered, 2);
+    assert!(state.is_cancelled());
+}
+
 #[cfg(windows)]
 #[test]
 fn win32_send_input_records_encode_utf16_surrogates_and_magic_tag() {
@@ -207,5 +289,82 @@ fn win32_desktop_host_creates_hidden_tray_and_keyboard_hook_and_shuts_down_clean
     assert!(saw_quit, "tray shutdown must emit TrayQuitRequested");
 
     // Dropping host unhooks WH_KEYBOARD_LL and joins the dedicated hook thread cleanly.
+    drop(host);
+}
+
+#[cfg(windows)]
+#[test]
+fn win32_safety_guard_hooks_install_and_immediately_abort_paced_backspaces_and_text() {
+    use flowasr_core::domain::TriggerHotkey;
+    use flowasr_core::traits::DesktopHost;
+    use flowasr_win32::injector::win32_input::to_win32_inputs;
+    use flowasr_win32::safety_guard::SafetyGuardHooks;
+    use flowasr_win32::Win32DesktopHost;
+    use std::sync::{mpsc, Arc};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+
+    // Verify Shift+Enter Win32 INPUT sequence encodes Shift down -> Return down -> Return up -> Shift up
+    // with FLOWASR_INJECT_MAGIC on every event.
+    let shift_enter_batches = plan_text_batches("A\nB", true);
+    let se_inputs = to_win32_inputs(&shift_enter_batches[1]);
+    assert_eq!(se_inputs.len(), 4);
+    unsafe {
+        assert_eq!(se_inputs[0].Anonymous.ki.wVk, VK_SHIFT_CODE);
+        assert_eq!(se_inputs[0].Anonymous.ki.dwFlags, 0);
+        assert_eq!(se_inputs[0].Anonymous.ki.dwExtraInfo, FLOWASR_INJECT_MAGIC);
+
+        assert_eq!(se_inputs[1].Anonymous.ki.wVk, VK_RETURN_CODE);
+        assert_eq!(se_inputs[1].Anonymous.ki.dwFlags, 0);
+        assert_eq!(se_inputs[1].Anonymous.ki.dwExtraInfo, FLOWASR_INJECT_MAGIC);
+
+        assert_eq!(se_inputs[2].Anonymous.ki.wVk, VK_RETURN_CODE);
+        assert_eq!(se_inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        assert_eq!(se_inputs[2].Anonymous.ki.dwExtraInfo, FLOWASR_INJECT_MAGIC);
+
+        assert_eq!(se_inputs[3].Anonymous.ki.wVk, VK_SHIFT_CODE);
+        assert_eq!(se_inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        assert_eq!(se_inputs[3].Anonymous.ki.dwExtraInfo, FLOWASR_INJECT_MAGIC);
+    }
+
+    // Standalone SafetyGuardHooks installs real WH_MOUSE_LL + SetWinEventHook(EVENT_SYSTEM_FOREGROUND).
+    let (tx, _rx) = mpsc::channel();
+    let standalone_state = Arc::new(SafetyGuardState::new());
+    let hooks = SafetyGuardHooks::spawn(Arc::clone(&standalone_state), tx)
+        .expect("spawn Win32 SafetyGuardHooks");
+    drop(hooks);
+
+    // Win32DesktopHost arms Safety Guard and immediately aborts paced Backspaces and text when tripped
+    // (sending zero SendInput keystrokes to the user's desktop).
+    let (host, _event_rx, tray) =
+        Win32DesktopHost::start(TriggerHotkey::right_alt()).expect("start Win32DesktopHost");
+    host.set_session_active(true);
+    host.set_safety_guard_active(true)
+        .expect("arm safety guard");
+    assert!(host.safety_guard_state().is_active());
+    assert!(!host.safety_guard_state().is_cancelled());
+
+    // Simulate Safety Guard trip (mouse interaction) and confirm zero Backspaces / chars are emitted.
+    assert!(host
+        .safety_guard_state()
+        .evaluate_mouse_event(WM_LBUTTONDOWN_MSG, 0)
+        .is_some());
+    let bs_res = host.send_backspaces_paced(5, Duration::from_millis(5));
+    assert!(matches!(bs_res, Err(HostError::AbortedBySafetyGuard)));
+    assert_eq!(host.last_aborted_operation_progress(), Some(0));
+
+    let text_res = host.inject_text_paced("abc", Duration::from_millis(5), false);
+    assert!(matches!(text_res, Err(HostError::AbortedBySafetyGuard)));
+    assert_eq!(host.last_aborted_operation_progress(), Some(0));
+
+    // Re-arming for a fresh session resets cancel latch cleanly.
+    host.set_safety_guard_active(true)
+        .expect("re-arm safety guard");
+    assert!(!host.safety_guard_state().is_cancelled());
+    host.set_safety_guard_active(false)
+        .expect("disarm safety guard");
+    assert!(!host.safety_guard_state().is_active());
+
+    host.request_tray_shutdown();
+    tray.run_message_loop();
     drop(host);
 }

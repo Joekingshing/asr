@@ -1,4 +1,6 @@
 #[cfg(windows)]
+use crate::safety_guard::SafetyGuardState;
+#[cfg(windows)]
 use flowasr_core::domain::{HostEvent, KeyboardHookPolicy, TriggerHotkey};
 #[cfg(windows)]
 use flowasr_core::traits::HostError;
@@ -22,18 +24,16 @@ use std::thread::{self, JoinHandle};
 pub struct HookSharedState {
     pub trigger_vk: AtomicU16,
     pub session_active: AtomicBool,
-    pub safety_guard_active: AtomicBool,
-    pub safety_guard_cancel: AtomicBool,
+    pub safety_guard: Arc<SafetyGuardState>,
 }
 
 #[cfg(windows)]
 impl HookSharedState {
-    pub fn new(initial_hotkey: &TriggerHotkey) -> Self {
+    pub fn new(initial_hotkey: &TriggerHotkey, safety_guard: Arc<SafetyGuardState>) -> Self {
         Self {
             trigger_vk: AtomicU16::new(initial_hotkey.primary_vk()),
             session_active: AtomicBool::new(false),
-            safety_guard_active: AtomicBool::new(false),
-            safety_guard_cancel: AtomicBool::new(false),
+            safety_guard,
         }
     }
 }
@@ -183,7 +183,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
 
             let session_active = ctx.shared.session_active.load(Ordering::Acquire);
-            let safety_guard_active = ctx.shared.safety_guard_active.load(Ordering::Acquire);
+            let safety_guard_active = ctx.shared.safety_guard.is_active();
             let decision = ctx.policy.evaluate(
                 kbd.vkCode as u16,
                 is_down,
@@ -193,16 +193,20 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 kbd.time as u64,
             );
 
-            if matches!(
-                decision.event,
-                Some(HostEvent::SafetyGuardTriggered(_)) | Some(HostEvent::CancelRequested)
-            ) {
-                ctx.shared
-                    .safety_guard_cancel
-                    .store(true, Ordering::Release);
-            }
-            if let Some(ev) = decision.event {
-                let _ = ctx.event_tx.send(ev);
+            match decision.event {
+                Some(HostEvent::SafetyGuardTriggered(reason)) => {
+                    if ctx.shared.safety_guard.trip_if_active() {
+                        let _ = ctx.event_tx.send(HostEvent::SafetyGuardTriggered(reason));
+                    }
+                }
+                Some(HostEvent::CancelRequested) => {
+                    ctx.shared.safety_guard.cancel_immediately();
+                    let _ = ctx.event_tx.send(HostEvent::CancelRequested);
+                }
+                Some(ev) => {
+                    let _ = ctx.event_tx.send(ev);
+                }
+                None => {}
             }
 
             decision.suppress_os_key

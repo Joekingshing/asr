@@ -121,6 +121,13 @@ pub trait DesktopHost: Send + Sync {
     /// Returns the number sent, or `Err(HostError::AbortedBySafetyGuard)`.
     fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError>;
 
+    /// Returns the number of characters or Backspaces already delivered by the most recent paced
+    /// operation that returned `Err(HostError::AbortedBySafetyGuard)`, allowing `InjectedBuffer`
+    /// to remain exact even on mid-batch cancellation.
+    fn last_aborted_operation_progress(&self) -> Option<usize> {
+        None
+    }
+
     /// Reads whether launch-on-login auto-start is currently enabled.
     fn get_auto_start(&self) -> Result<bool, HostError>;
 
