@@ -17,244 +17,135 @@ pub const VK_RETURN_CODE: u16 = 0x0D;
 /// Win32 virtual key code for `Shift`.
 pub const VK_SHIFT_CODE: u16 = 0x10;
 
-/// Single keyboard key supported for a Trigger Hotkey.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TriggerKey {
-    RightAlt,
-    LeftAlt,
-    RightCtrl,
-    LeftCtrl,
-    RightShift,
-    LeftShift,
-    CapsLock,
-    Pause,
-    ScrollLock,
-    Insert,
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-    F13,
-    F14,
-    F15,
-    F16,
-    F17,
-    F18,
-    F19,
-    F20,
-    F21,
-    F22,
-    F23,
-    F24,
-    /// Any other Win32 virtual-key code (0x01..=0xFE).
-    VirtualKey(u16),
+/// Default Personal Vocabulary terms shipped with FlowASR.
+pub const DEFAULT_PERSONAL_VOCABULARY: &[&str] = &[
+    "Antigravity",
+    "Typeless",
+    "Rust",
+    "ASR",
+    "grill-with-docs",
+    "sherpa-onnx",
+    "FlowASR",
+];
+
+macro_rules! define_trigger_keys {
+    (
+        $(
+            $variant:ident => ($vk:expr, $display:expr, [ $($alias:expr),+ ])
+        ),+ $(,)?
+    ) => {
+        /// Single keyboard key supported for a Trigger Hotkey.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum TriggerKey {
+            $( $variant, )+
+            /// Any other Win32 virtual-key code (0x01..=0xFE).
+            VirtualKey(u16),
+        }
+
+        impl TriggerKey {
+            /// Returns the Windows virtual-key code (`VK_*`) for this key.
+            pub const fn vk_code(self) -> u16 {
+                match self {
+                    $( Self::$variant => $vk, )+
+                    Self::VirtualKey(vk) => vk,
+                }
+            }
+
+            /// Converts a Windows virtual-key code into a `TriggerKey`.
+            pub const fn from_vk_code(vk: u16) -> Option<Self> {
+                if vk == 0 || vk > 0xFE {
+                    return None;
+                }
+                Some(match vk {
+                    $( $vk => Self::$variant, )+
+                    other => Self::VirtualKey(other),
+                })
+            }
+        }
+
+        impl fmt::Display for TriggerKey {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    $( Self::$variant => f.write_str($display), )+
+                    Self::VirtualKey(vk) => write!(f, "VK_0x{vk:02X}"),
+                }
+            }
+        }
+
+        impl FromStr for TriggerKey {
+            type Err = ParseTriggerHotkeyError;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                let trimmed = raw.trim();
+                let normalized: String = trimmed
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+                    .flat_map(char::to_lowercase)
+                    .collect();
+
+                let key = match normalized.as_str() {
+                    $( $( $alias )|+ => Self::$variant, )+
+                    _ => {
+                        if let Some(hex) = trimmed
+                            .strip_prefix("VK_0x")
+                            .or_else(|| trimmed.strip_prefix("vk_0x"))
+                            .or_else(|| trimmed.strip_prefix("0x"))
+                        {
+                            if let Ok(code) = u16::from_str_radix(hex, 16) {
+                                if let Some(k) = Self::from_vk_code(code) {
+                                    return Ok(k);
+                                }
+                            }
+                        }
+                        return Err(ParseTriggerHotkeyError(raw.to_string()));
+                    }
+                };
+                Ok(key)
+            }
+        }
+    };
 }
 
-impl TriggerKey {
-    /// Returns the Windows virtual-key code (`VK_*`) for this key.
-    pub const fn vk_code(self) -> u16 {
-        match self {
-            Self::RightAlt => 0xA5,   // VK_RMENU
-            Self::LeftAlt => 0xA4,    // VK_LMENU
-            Self::RightCtrl => 0xA3,  // VK_RCONTROL
-            Self::LeftCtrl => 0xA2,   // VK_LCONTROL
-            Self::RightShift => 0xA1, // VK_RSHIFT
-            Self::LeftShift => 0xA0,  // VK_LSHIFT
-            Self::CapsLock => 0x14,   // VK_CAPITAL
-            Self::Pause => 0x13,      // VK_PAUSE
-            Self::ScrollLock => 0x91, // VK_SCROLL
-            Self::Insert => 0x2D,     // VK_INSERT
-            Self::F1 => 0x70,
-            Self::F2 => 0x71,
-            Self::F3 => 0x72,
-            Self::F4 => 0x73,
-            Self::F5 => 0x74,
-            Self::F6 => 0x75,
-            Self::F7 => 0x76,
-            Self::F8 => 0x77,
-            Self::F9 => 0x78,
-            Self::F10 => 0x79,
-            Self::F11 => 0x7A,
-            Self::F12 => 0x7B,
-            Self::F13 => 0x7C,
-            Self::F14 => 0x7D,
-            Self::F15 => 0x7E,
-            Self::F16 => 0x7F,
-            Self::F17 => 0x80,
-            Self::F18 => 0x81,
-            Self::F19 => 0x82,
-            Self::F20 => 0x83,
-            Self::F21 => 0x84,
-            Self::F22 => 0x85,
-            Self::F23 => 0x86,
-            Self::F24 => 0x87,
-            Self::VirtualKey(vk) => vk,
-        }
-    }
-
-    /// Converts a Windows virtual-key code into a `TriggerKey`.
-    pub const fn from_vk_code(vk: u16) -> Option<Self> {
-        if vk == 0 || vk > 0xFE {
-            return None;
-        }
-        Some(match vk {
-            0xA5 => Self::RightAlt,
-            0xA4 => Self::LeftAlt,
-            0xA3 => Self::RightCtrl,
-            0xA2 => Self::LeftCtrl,
-            0xA1 => Self::RightShift,
-            0xA0 => Self::LeftShift,
-            0x14 => Self::CapsLock,
-            0x13 => Self::Pause,
-            0x91 => Self::ScrollLock,
-            0x2D => Self::Insert,
-            0x70 => Self::F1,
-            0x71 => Self::F2,
-            0x72 => Self::F3,
-            0x73 => Self::F4,
-            0x74 => Self::F5,
-            0x75 => Self::F6,
-            0x76 => Self::F7,
-            0x77 => Self::F8,
-            0x78 => Self::F9,
-            0x79 => Self::F10,
-            0x7A => Self::F11,
-            0x7B => Self::F12,
-            0x7C => Self::F13,
-            0x7D => Self::F14,
-            0x7E => Self::F15,
-            0x7F => Self::F16,
-            0x80 => Self::F17,
-            0x81 => Self::F18,
-            0x82 => Self::F19,
-            0x83 => Self::F20,
-            0x84 => Self::F21,
-            0x85 => Self::F22,
-            0x86 => Self::F23,
-            0x87 => Self::F24,
-            other => Self::VirtualKey(other),
-        })
-    }
-}
-
-impl fmt::Display for TriggerKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RightAlt => f.write_str("Right Alt"),
-            Self::LeftAlt => f.write_str("Left Alt"),
-            Self::RightCtrl => f.write_str("Right Ctrl"),
-            Self::LeftCtrl => f.write_str("Left Ctrl"),
-            Self::RightShift => f.write_str("Right Shift"),
-            Self::LeftShift => f.write_str("Left Shift"),
-            Self::CapsLock => f.write_str("CapsLock"),
-            Self::Pause => f.write_str("Pause"),
-            Self::ScrollLock => f.write_str("ScrollLock"),
-            Self::Insert => f.write_str("Insert"),
-            Self::F1 => f.write_str("F1"),
-            Self::F2 => f.write_str("F2"),
-            Self::F3 => f.write_str("F3"),
-            Self::F4 => f.write_str("F4"),
-            Self::F5 => f.write_str("F5"),
-            Self::F6 => f.write_str("F6"),
-            Self::F7 => f.write_str("F7"),
-            Self::F8 => f.write_str("F8"),
-            Self::F9 => f.write_str("F9"),
-            Self::F10 => f.write_str("F10"),
-            Self::F11 => f.write_str("F11"),
-            Self::F12 => f.write_str("F12"),
-            Self::F13 => f.write_str("F13"),
-            Self::F14 => f.write_str("F14"),
-            Self::F15 => f.write_str("F15"),
-            Self::F16 => f.write_str("F16"),
-            Self::F17 => f.write_str("F17"),
-            Self::F18 => f.write_str("F18"),
-            Self::F19 => f.write_str("F19"),
-            Self::F20 => f.write_str("F20"),
-            Self::F21 => f.write_str("F21"),
-            Self::F22 => f.write_str("F22"),
-            Self::F23 => f.write_str("F23"),
-            Self::F24 => f.write_str("F24"),
-            Self::VirtualKey(vk) => write!(f, "VK_0x{vk:02X}"),
-        }
-    }
+define_trigger_keys! {
+    RightAlt   => (0xA5, "Right Alt",   ["rightalt", "ralt", "vkrmenu", "rmenu"]),
+    LeftAlt    => (0xA4, "Left Alt",    ["leftalt", "lalt", "vklmenu", "lmenu"]),
+    RightCtrl  => (0xA3, "Right Ctrl",  ["rightctrl", "rightcontrol", "rctrl", "vkrcontrol"]),
+    LeftCtrl   => (0xA2, "Left Ctrl",   ["leftctrl", "leftcontrol", "lctrl", "vklcontrol"]),
+    RightShift => (0xA1, "Right Shift", ["rightshift", "rshift", "vkrshift"]),
+    LeftShift  => (0xA0, "Left Shift",  ["leftshift", "lshift", "vklshift"]),
+    CapsLock   => (0x14, "CapsLock",    ["capslock", "caps", "vkcapital"]),
+    Pause      => (0x13, "Pause",       ["pause", "pausebreak", "vkpause"]),
+    ScrollLock => (0x91, "ScrollLock",  ["scrolllock", "vkscroll"]),
+    Insert     => (0x2D, "Insert",      ["insert", "ins", "vkinsert"]),
+    F1         => (0x70, "F1",          ["f1"]),
+    F2         => (0x71, "F2",          ["f2"]),
+    F3         => (0x72, "F3",          ["f3"]),
+    F4         => (0x73, "F4",          ["f4"]),
+    F5         => (0x74, "F5",          ["f5"]),
+    F6         => (0x75, "F6",          ["f6"]),
+    F7         => (0x76, "F7",          ["f7"]),
+    F8         => (0x77, "F8",          ["f8"]),
+    F9         => (0x78, "F9",          ["f9"]),
+    F10        => (0x79, "F10",         ["f10"]),
+    F11        => (0x7A, "F11",         ["f11"]),
+    F12        => (0x7B, "F12",         ["f12"]),
+    F13        => (0x7C, "F13",         ["f13"]),
+    F14        => (0x7D, "F14",         ["f14"]),
+    F15        => (0x7E, "F15",         ["f15"]),
+    F16        => (0x7F, "F16",         ["f16"]),
+    F17        => (0x80, "F17",         ["f17"]),
+    F18        => (0x81, "F18",         ["f18"]),
+    F19        => (0x82, "F19",         ["f19"]),
+    F20        => (0x83, "F20",         ["f20"]),
+    F21        => (0x84, "F21",         ["f21"]),
+    F22        => (0x85, "F22",         ["f22"]),
+    F23        => (0x86, "F23",         ["f23"]),
+    F24        => (0x87, "F24",         ["f24"]),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid Trigger Hotkey '{0}'")]
 pub struct ParseTriggerHotkeyError(pub String);
-
-impl FromStr for TriggerKey {
-    type Err = ParseTriggerHotkeyError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let trimmed = raw.trim();
-        let normalized: String = trimmed
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-            .flat_map(char::to_lowercase)
-            .collect();
-
-        let key = match normalized.as_str() {
-            "rightalt" | "ralt" | "vkrmenu" | "rmenu" => Self::RightAlt,
-            "leftalt" | "lalt" | "vklmenu" | "lmenu" => Self::LeftAlt,
-            "rightctrl" | "rightcontrol" | "rctrl" | "vkrcontrol" => Self::RightCtrl,
-            "leftctrl" | "leftcontrol" | "lctrl" | "vklcontrol" => Self::LeftCtrl,
-            "rightshift" | "rshift" | "vkrshift" => Self::RightShift,
-            "leftshift" | "lshift" | "vklshift" => Self::LeftShift,
-            "capslock" | "caps" | "vkcapital" => Self::CapsLock,
-            "pause" | "pausebreak" | "vkpause" => Self::Pause,
-            "scrolllock" | "vkscroll" => Self::ScrollLock,
-            "insert" | "ins" | "vkinsert" => Self::Insert,
-            "f1" => Self::F1,
-            "f2" => Self::F2,
-            "f3" => Self::F3,
-            "f4" => Self::F4,
-            "f5" => Self::F5,
-            "f6" => Self::F6,
-            "f7" => Self::F7,
-            "f8" => Self::F8,
-            "f9" => Self::F9,
-            "f10" => Self::F10,
-            "f11" => Self::F11,
-            "f12" => Self::F12,
-            "f13" => Self::F13,
-            "f14" => Self::F14,
-            "f15" => Self::F15,
-            "f16" => Self::F16,
-            "f17" => Self::F17,
-            "f18" => Self::F18,
-            "f19" => Self::F19,
-            "f20" => Self::F20,
-            "f21" => Self::F21,
-            "f22" => Self::F22,
-            "f23" => Self::F23,
-            "f24" => Self::F24,
-            _ => {
-                if let Some(hex) = trimmed
-                    .strip_prefix("VK_0x")
-                    .or_else(|| trimmed.strip_prefix("vk_0x"))
-                    .or_else(|| trimmed.strip_prefix("0x"))
-                {
-                    if let Ok(code) = u16::from_str_radix(hex, 16) {
-                        if let Some(k) = Self::from_vk_code(code) {
-                            return Ok(k);
-                        }
-                    }
-                }
-                return Err(ParseTriggerHotkeyError(raw.to_string()));
-            }
-        };
-        Ok(key)
-    }
-}
 
 /// The user-configured Trigger Hotkey (single key or key combination) that starts and stops a
 /// Dictation Session.
@@ -282,6 +173,32 @@ impl TriggerHotkey {
 
     pub const fn primary_vk(&self) -> u16 {
         self.key.vk_code()
+    }
+
+    /// Packs `(primary_vk, up to 3 modifier VKs)` into one atomic `u64` for lock-free hook sync.
+    pub fn encode_atomic(&self) -> u64 {
+        let mut packed = u64::from(self.key.vk_code());
+        let mut slot = 0usize;
+        for m in &self.modifiers {
+            let vk = m.vk_code();
+            if vk == 0 || vk == self.key.vk_code() {
+                continue;
+            }
+            if slot < 3 {
+                packed |= u64::from(vk) << (16 * (slot + 1));
+                slot += 1;
+            }
+        }
+        packed
+    }
+
+    /// Unpacks `(primary_vk, [mod0, mod1, mod2])` from `encode_atomic`. Zero entries are unused.
+    pub const fn decode_atomic(packed: u64) -> (u16, [u16; 3]) {
+        let primary = (packed & 0xFFFF) as u16;
+        let m0 = ((packed >> 16) & 0xFFFF) as u16;
+        let m1 = ((packed >> 32) & 0xFFFF) as u16;
+        let m2 = ((packed >> 48) & 0xFFFF) as u16;
+        (primary, [m0, m1, m2])
     }
 }
 
@@ -320,7 +237,15 @@ impl FromStr for TriggerHotkey {
         for part in prefix {
             let m = TriggerKey::from_str(part)
                 .map_err(|_| ParseTriggerHotkeyError(raw.to_string()))?;
-            modifiers.push(m);
+            if m.vk_code() == key.vk_code() {
+                return Err(ParseTriggerHotkeyError(raw.to_string()));
+            }
+            if !modifiers.iter().any(|existing: &TriggerKey| existing.vk_code() == m.vk_code()) {
+                modifiers.push(m);
+            }
+        }
+        if modifiers.len() > 3 {
+            return Err(ParseTriggerHotkeyError(raw.to_string()));
         }
         Ok(Self { key, modifiers })
     }
@@ -406,15 +331,7 @@ impl PersonalVocabulary {
 
 impl Default for PersonalVocabulary {
     fn default() -> Self {
-        Self::new([
-            "Antigravity",
-            "Typeless",
-            "Rust",
-            "ASR",
-            "grill-with-docs",
-            "sherpa-onnx",
-            "FlowASR",
-        ])
+        Self::new(DEFAULT_PERSONAL_VOCABULARY.iter().copied())
     }
 }
 
@@ -498,6 +415,11 @@ pub struct StreamingUpdate {
     pub completed_segment: Option<Segment>,
     /// Normalized audio amplitude in `[0.0, 1.0]` for visual status feedback.
     pub audio_level: f32,
+    /// Optional speech-activity verdict from the Stage-1 pause VAD (`Some(true)` = active speech,
+    /// `Some(false)` = silence / ambient noise below VAD speech threshold, `None` = unspecified).
+    pub is_speech: Option<bool>,
+    /// `true` when the Stage-1 pause VAD detected continuous silence reaching `long_silence_auto_stop_secs`.
+    pub long_silence_auto_stop: bool,
 }
 
 /// Output produced by a `RevisionEngine` over a Segment or Dictation Session transcript.
@@ -534,7 +456,6 @@ pub enum CapsuleState {
     Hidden,
     Listening { audio_level: f32 },
     Revising,
-    Error { message: String },
 }
 
 /// Event raised by the Safety Guard when manual input or focus change invalidates the
@@ -600,12 +521,14 @@ pub struct HookDecision {
     pub event: Option<HostEvent>,
 }
 
-/// Stateful, lock-free-compatible low-level keyboard policy for Trigger Hotkey suppression,
-/// loopback filtering via `FLOWASR_INJECT_MAGIC`, active-session `Esc` cancellation, and
-/// Safety Guard physical key detection.
+/// Stateful, lock-free-compatible low-level keyboard policy for Trigger Hotkey suppression
+/// (both single keys and modifier combinations), loopback filtering via `FLOWASR_INJECT_MAGIC`,
+/// active-session `Esc` cancellation, and Safety Guard physical key detection.
 #[derive(Debug, Clone)]
 pub struct KeyboardHookPolicy {
     trigger_vk: u16,
+    required_modifiers: [u16; 3],
+    held_vks: [u64; 4],
     trigger_held: bool,
     esc_suppressed: bool,
 }
@@ -614,18 +537,81 @@ impl KeyboardHookPolicy {
     pub const fn new(trigger_vk: u16) -> Self {
         Self {
             trigger_vk,
+            required_modifiers: [0; 3],
+            held_vks: [0; 4],
             trigger_held: false,
             esc_suppressed: false,
         }
     }
 
+    pub fn from_hotkey(hotkey: &TriggerHotkey) -> Self {
+        let mut policy = Self::new(hotkey.primary_vk());
+        policy.set_trigger_hotkey(hotkey);
+        policy
+    }
+
     pub fn set_trigger_vk(&mut self, trigger_vk: u16) {
         self.trigger_vk = trigger_vk;
+        self.required_modifiers = [0; 3];
         self.trigger_held = false;
+    }
+
+    pub fn set_trigger_hotkey(&mut self, hotkey: &TriggerHotkey) {
+        self.set_encoded_hotkey(hotkey.encode_atomic());
+    }
+
+    pub fn set_encoded_hotkey(&mut self, encoded: u64) {
+        let (primary, mods) = TriggerHotkey::decode_atomic(encoded);
+        self.trigger_vk = primary;
+        self.required_modifiers = mods;
+        self.trigger_held = false;
+    }
+
+    pub const fn encoded_hotkey(&self) -> u64 {
+        (self.trigger_vk as u64)
+            | ((self.required_modifiers[0] as u64) << 16)
+            | ((self.required_modifiers[1] as u64) << 32)
+            | ((self.required_modifiers[2] as u64) << 48)
     }
 
     pub const fn trigger_vk(&self) -> u16 {
         self.trigger_vk
+    }
+
+    fn has_no_modifiers(&self) -> bool {
+        self.required_modifiers == [0; 3]
+    }
+
+    fn is_required_modifier(&self, vk_code: u16) -> bool {
+        vk_code != 0 && self.required_modifiers.contains(&vk_code)
+    }
+
+    fn set_vk_held(&mut self, vk_code: u16, held: bool) {
+        if vk_code < 256 {
+            let word = (vk_code / 64) as usize;
+            let mask = 1u64 << (vk_code % 64);
+            if held {
+                self.held_vks[word] |= mask;
+            } else {
+                self.held_vks[word] &= !mask;
+            }
+        }
+    }
+
+    fn is_vk_held(&self, vk_code: u16) -> bool {
+        if vk_code < 256 {
+            let word = (vk_code / 64) as usize;
+            let mask = 1u64 << (vk_code % 64);
+            (self.held_vks[word] & mask) != 0
+        } else {
+            false
+        }
+    }
+
+    fn modifiers_satisfied(&self) -> bool {
+        self.required_modifiers
+            .iter()
+            .all(|&m| m == 0 || self.is_vk_held(m))
     }
 
     pub fn evaluate(
@@ -645,25 +631,35 @@ impl KeyboardHookPolicy {
             };
         }
 
-        // Configured single-key Trigger Hotkey: suppress OS behavior on BOTH down and up.
+        // Configured Trigger Hotkey (single key or modifier+key): suppress OS behavior on down/up
+        // only when all required modifiers are held (or completing an already-engaged trigger).
         if vk_code == self.trigger_vk {
             if is_down {
-                let is_repeat = self.trigger_held;
-                self.trigger_held = true;
-                return HookDecision {
-                    suppress_os_key: true,
-                    event: Some(HostEvent::TriggerHotkeyDown {
-                        is_repeat,
-                        timestamp_ms,
-                    }),
-                };
-            } else {
+                if self.trigger_held || self.modifiers_satisfied() {
+                    let is_repeat = self.trigger_held;
+                    self.trigger_held = true;
+                    return HookDecision {
+                        suppress_os_key: true,
+                        event: Some(HostEvent::TriggerHotkeyDown {
+                            is_repeat,
+                            timestamp_ms,
+                        }),
+                    };
+                }
+            } else if self.trigger_held || self.has_no_modifiers() {
                 self.trigger_held = false;
                 return HookDecision {
                     suppress_os_key: true,
                     event: Some(HostEvent::TriggerHotkeyUp { timestamp_ms }),
                 };
+            } else {
+                return HookDecision {
+                    suppress_os_key: false,
+                    event: None,
+                };
             }
+        } else {
+            self.set_vk_held(vk_code, is_down);
         }
 
         // Escape cancels an active Dictation Session and is suppressed only while active
@@ -690,7 +686,9 @@ impl KeyboardHookPolicy {
         }
 
         // Physical keystrokes during active Safety Guard trip the guard without suppressing user typing.
-        if safety_guard_active && is_down {
+        // Modifiers belonging to the active Trigger Hotkey combo do not trip Safety Guard so the
+        // user can press e.g. `Left Ctrl+F8` to stop dictation without cancelling Revision.
+        if safety_guard_active && is_down && !self.is_required_modifier(vk_code) {
             return HookDecision {
                 suppress_os_key: false,
                 event: Some(HostEvent::SafetyGuardTriggered(

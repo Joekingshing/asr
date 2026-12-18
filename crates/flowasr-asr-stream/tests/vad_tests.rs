@@ -168,3 +168,127 @@ fn pause_vad_computes_monotonic_rms_amplitude_and_optional_long_silence_auto_sto
         "2.0 s of continuous silence must raise long_silence_auto_stop"
     );
 }
+
+#[test]
+fn c2_real_pause_segment_detector_with_ambient_room_noise_triggers_controller_auto_stop() {
+    use flowasr_core::config::AppConfig;
+    use flowasr_core::domain::{
+        CapsuleState, Segment, SessionPhase, StreamingUpdate, TriggerKey, TriggerMode,
+    };
+    use flowasr_core::session::DictationController;
+    use flowasr_core::testing::{FakeDesktopHost, FakeGpuLifecycle};
+    use flowasr_core::traits::{
+        GpuLifecycle, InferenceBackend, InferenceError, RevisionEngine, SecondPassAsr,
+        StreamingAsr, StreamingAsrFactory,
+    };
+    use std::sync::Arc;
+
+    struct VadBackedStream {
+        vad: PauseSegmentDetector,
+    }
+
+    impl StreamingAsr for VadBackedStream {
+        fn accept_waveform_16k(&mut self, samples: &[f32]) -> Result<StreamingUpdate, InferenceError> {
+            let vad_update = self.vad.process_frame(samples);
+            Ok(StreamingUpdate {
+                live_stream_delta: String::new(),
+                completed_segment: vad_update.completed_segment.map(|s| Segment {
+                    index: s.index,
+                    audio_pcm_16k: s.audio_pcm_16k,
+                    live_stream_text: String::new(),
+                }),
+                audio_level: vad_update.audio_level,
+                is_speech: Some(vad_update.is_speech),
+                long_silence_auto_stop: vad_update.long_silence_auto_stop,
+            })
+        }
+
+        fn flush_segment(&mut self) -> Result<Option<Segment>, InferenceError> {
+            Ok(self.vad.flush().map(|s| Segment {
+                index: s.index,
+                audio_pcm_16k: s.audio_pcm_16k,
+                live_stream_text: String::new(),
+            }))
+        }
+
+        fn reset(&mut self) {
+            self.vad.reset();
+        }
+    }
+
+    struct VadBackedFactory {
+        vad_config: VadConfig,
+    }
+
+    impl StreamingAsrFactory for VadBackedFactory {
+        fn create_stream(&self) -> Result<Box<dyn StreamingAsr>, InferenceError> {
+            Ok(Box::new(VadBackedStream {
+                vad: PauseSegmentDetector::new(self.vad_config.clone()),
+            }))
+        }
+    }
+
+    struct VadBackedBackend {
+        factory: VadBackedFactory,
+        gpu: FakeGpuLifecycle,
+    }
+
+    impl InferenceBackend for VadBackedBackend {
+        fn streaming_asr(&self) -> &dyn StreamingAsrFactory {
+            &self.factory
+        }
+        fn second_pass_asr(&self) -> Option<&dyn SecondPassAsr> {
+            None
+        }
+        fn revision_engine(&self) -> Option<&dyn RevisionEngine> {
+            None
+        }
+        fn gpu_lifecycle(&self) -> &dyn GpuLifecycle {
+            &self.gpu
+        }
+    }
+
+    let config = AppConfig {
+        trigger_mode: TriggerMode::Toggle,
+        long_silence_auto_stop_secs: Some(2),
+        typing_pace_ms: 0,
+        ..AppConfig::default()
+    };
+    let vad_config = VadConfig {
+        pause_silence_ms: config.pause_silence_ms,
+        long_silence_auto_stop_secs: config.long_silence_auto_stop_secs,
+        ..VadConfig::default()
+    };
+
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(VadBackedBackend {
+        factory: VadBackedFactory { vad_config },
+        gpu: FakeGpuLifecycle::new(0),
+    });
+    let mut controller = DictationController::new(config, host.clone(), backend).expect("init");
+
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 30);
+    controller.drain_events(&host).expect("start");
+
+    // 300 ms real speech, then 2.0 s of realistic -45 dB ambient room noise (amplitude ~0.007 -> RMS ~0.005,
+    // which maps to audio_level ~0.26, far above the old broken 0.02 threshold but well below VAD's 0.015 RMS!).
+    for i in 0..3 {
+        host.push_audio_frame(sine_frame(440.0, 0.15, 1600, i * 1600));
+    }
+    controller.pump_audio().expect("pump speech");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    for i in 0..20 {
+        host.push_audio_frame(sine_frame(120.0, 0.007, 1600, i * 1600));
+    }
+    controller.pump_audio().expect("pump 2s ambient noise");
+
+    assert_eq!(
+        controller.phase(),
+        SessionPhase::Idle,
+        "2.0 s of -45 dB ambient room noise below VAD threshold must auto-stop via PauseSegmentDetector"
+    );
+    assert!(controller.auto_stopped_by_long_silence());
+    assert_eq!(host.last_capsule_state(), Some(CapsuleState::Hidden));
+}

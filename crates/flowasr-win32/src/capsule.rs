@@ -44,7 +44,6 @@ pub fn capsule_status_label(state: &CapsuleState) -> Option<&'static str> {
         CapsuleState::Hidden => None,
         CapsuleState::Listening { .. } => Some("Listening"),
         CapsuleState::Revising => Some("Revising"),
-        CapsuleState::Error { .. } => Some("Audio Error"),
     }
 }
 
@@ -141,6 +140,11 @@ pub fn render_capsule_argb(
     }
 
     // 2. Status indicator dot on the left (x = 18, centered vertically).
+    let mut canvas = BgraCanvas {
+        pixels: &mut pixels,
+        width,
+        height,
+    };
     let (dot_r, dot_g, dot_b, glow_strength) = match state {
         CapsuleState::Listening { audio_level } => {
             let lvl = if audio_level.is_finite() {
@@ -154,13 +158,9 @@ pub fn render_capsule_argb(
             let pulse = 0.5 + 0.5 * (anim_phase * 5.0).sin();
             (251.0, 191.0, 36.0, 0.25 + 0.40 * pulse) // warm amber #FBBF24
         }
-        CapsuleState::Error { .. } => (248.0, 113.0, 113.0, 0.35), // coral red #F87171
         CapsuleState::Hidden => (0.0, 0.0, 0.0, 0.0),
     };
-    draw_glow_dot(
-        &mut pixels,
-        width,
-        height,
+    canvas.draw_glow_dot(
         18.0,
         half_h,
         4.2,
@@ -181,10 +181,7 @@ pub fn render_capsule_argb(
             let heights = compute_level_bar_heights(*audio_level, bar_count, 4.0, 18.0, anim_phase);
             for (i, bar_h) in heights.into_iter().enumerate() {
                 let cx = bars_start_x + (i as f32) * (bar_w + bar_gap) + bar_w * 0.5;
-                draw_rounded_bar(
-                    &mut pixels,
-                    width,
-                    height,
+                canvas.draw_rounded_bar(
                     cx,
                     half_h,
                     bar_w,
@@ -200,10 +197,7 @@ pub fn render_capsule_argb(
                 let bar_h = 4.0 + 9.0 * wave;
                 let alpha = 0.45 + 0.50 * wave;
                 let cx = bars_start_x + (i as f32) * (bar_w + bar_gap) + bar_w * 0.5;
-                draw_rounded_bar(
-                    &mut pixels,
-                    width,
-                    height,
+                canvas.draw_rounded_bar(
                     cx,
                     half_h,
                     bar_w,
@@ -213,7 +207,7 @@ pub fn render_capsule_argb(
                 );
             }
         }
-        CapsuleState::Error { .. } | CapsuleState::Hidden => {}
+        CapsuleState::Hidden => {}
     }
 
     pixels
@@ -282,74 +276,76 @@ fn blend_over_pixel(slot: &mut [u8], src_rgb: (f32, f32, f32), src_alpha: f32) {
     store_premul_bgra(slot, out_r, out_g, out_b, out_a);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_glow_dot(
-    pixels: &mut [u8],
+struct BgraCanvas<'a> {
+    pixels: &'a mut [u8],
     width: u32,
     height: u32,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    glow_radius: f32,
-    rgb: (f32, f32, f32),
-    glow_strength: f32,
-) {
-    let min_x = ((cx - glow_radius - 1.0).floor().max(0.0)) as u32;
-    let max_x = ((cx + glow_radius + 1.0).ceil().min(width as f32)) as u32;
-    let min_y = ((cy - glow_radius - 1.0).floor().max(0.0)) as u32;
-    let max_y = ((cy + glow_radius + 1.0).ceil().min(height as f32)) as u32;
+}
 
-    for y in min_y..max_y {
-        let dy = (y as f32 + 0.5) - cy;
-        for x in min_x..max_x {
-            let dx = (x as f32 + 0.5) - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * width + x) * 4) as usize;
+impl BgraCanvas<'_> {
+    fn draw_glow_dot(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        glow_radius: f32,
+        rgb: (f32, f32, f32),
+        glow_strength: f32,
+    ) {
+        let min_x = ((cx - glow_radius - 1.0).floor().max(0.0)) as u32;
+        let max_x = ((cx + glow_radius + 1.0).ceil().min(self.width as f32)) as u32;
+        let min_y = ((cy - glow_radius - 1.0).floor().max(0.0)) as u32;
+        let max_y = ((cy + glow_radius + 1.0).ceil().min(self.height as f32)) as u32;
 
-            if dist < glow_radius {
-                let t = (1.0 - dist / glow_radius).clamp(0.0, 1.0);
-                let halo_a = t * t * glow_strength;
-                blend_over_pixel(&mut pixels[idx..idx + 4], rgb, halo_a);
-            }
+        for y in min_y..max_y {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in min_x..max_x {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let idx = ((y * self.width + x) * 4) as usize;
 
-            let dot_cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
-            if dot_cov > 0.0 {
-                blend_over_pixel(&mut pixels[idx..idx + 4], rgb, dot_cov);
+                if dist < glow_radius {
+                    let t = (1.0 - dist / glow_radius).clamp(0.0, 1.0);
+                    let halo_a = t * t * glow_strength;
+                    blend_over_pixel(&mut self.pixels[idx..idx + 4], rgb, halo_a);
+                }
+
+                let dot_cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if dot_cov > 0.0 {
+                    blend_over_pixel(&mut self.pixels[idx..idx + 4], rgb, dot_cov);
+                }
             }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn draw_rounded_bar(
-    pixels: &mut [u8],
-    width: u32,
-    height: u32,
-    cx: f32,
-    cy: f32,
-    bar_w: f32,
-    bar_h: f32,
-    rgb: (f32, f32, f32),
-    alpha: f32,
-) {
-    let r = bar_w * 0.5;
-    let half_inner_h = (bar_h * 0.5 - r).max(0.0);
+    fn draw_rounded_bar(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        bar_w: f32,
+        bar_h: f32,
+        rgb: (f32, f32, f32),
+        alpha: f32,
+    ) {
+        let r = bar_w * 0.5;
+        let half_inner_h = (bar_h * 0.5 - r).max(0.0);
 
-    let min_x = ((cx - r - 1.5).floor().max(0.0)) as u32;
-    let max_x = ((cx + r + 1.5).ceil().min(width as f32)) as u32;
-    let min_y = ((cy - bar_h * 0.5 - 1.5).floor().max(0.0)) as u32;
-    let max_y = ((cy + bar_h * 0.5 + 1.5).ceil().min(height as f32)) as u32;
+        let min_x = ((cx - r - 1.5).floor().max(0.0)) as u32;
+        let max_x = ((cx + r + 1.5).ceil().min(self.width as f32)) as u32;
+        let min_y = ((cy - bar_h * 0.5 - 1.5).floor().max(0.0)) as u32;
+        let max_y = ((cy + bar_h * 0.5 + 1.5).ceil().min(self.height as f32)) as u32;
 
-    for y in min_y..max_y {
-        let py = (y as f32 + 0.5) - cy;
-        let qy = (py.abs() - half_inner_h).max(0.0);
-        for x in min_x..max_x {
-            let px = (x as f32 + 0.5) - cx;
-            let dist = (px * px + qy * qy).sqrt() - r;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let idx = ((y * width + x) * 4) as usize;
-                blend_over_pixel(&mut pixels[idx..idx + 4], rgb, cov * alpha);
+        for y in min_y..max_y {
+            let py = (y as f32 + 0.5) - cy;
+            let qy = (py.abs() - half_inner_h).max(0.0);
+            for x in min_x..max_x {
+                let px = (x as f32 + 0.5) - cx;
+                let dist = (px * px + qy * qy).sqrt() - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let idx = ((y * self.width + x) * 4) as usize;
+                    blend_over_pixel(&mut self.pixels[idx..idx + 4], rgb, cov * alpha);
+                }
             }
         }
     }
@@ -359,31 +355,28 @@ fn draw_rounded_bar(
 pub mod win32_capsule {
     use super::{
         capsule_status_label, composite_text_coverage, compute_capsule_position,
-        render_capsule_argb, WorkArea, CAPSULE_BOTTOM_MARGIN, CAPSULE_HEIGHT, CAPSULE_WIDTH,
+        render_capsule_argb, CAPSULE_BOTTOM_MARGIN, CAPSULE_HEIGHT, CAPSULE_WIDTH,
     };
+    use crate::win32_util::{create_segoe_ui_font, current_work_area, to_wide_null, TopDownDib};
     use flowasr_core::domain::CapsuleState;
     use flowasr_core::traits::HostError;
-    use std::ffi::c_void;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-        GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-        ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, FF_SWISS, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+        ANTIALIASED_QUALITY, BLENDFUNCTION, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        FW_SEMIBOLD, HFONT, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer,
         RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, UpdateLayeredWindow, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST,
-        MA_NOACTIVATE, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_HIDE, ULW_ALPHA, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        UpdateLayeredWindow, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
+        WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const REVISING_TIMER_ID: usize = 1;
@@ -443,7 +436,11 @@ pub mod win32_capsule {
                     )));
                 }
 
-                let font = create_segoe_ui_font(-13);
+                let font = create_segoe_ui_font(
+                    -13,
+                    FW_SEMIBOLD as i32,
+                    ANTIALIASED_QUALITY as u32,
+                );
                 let mut state = Box::new(CapsuleWindowState {
                     current_state: CapsuleState::Hidden,
                     anim_phase: 0.0,
@@ -480,7 +477,7 @@ pub mod win32_capsule {
                         render_and_present(self.hwnd, &self.state);
                         SetTimer(self.hwnd, REVISING_TIMER_ID, REVISING_TIMER_MS, None);
                     }
-                    CapsuleState::Listening { .. } | CapsuleState::Error { .. } => {
+                    CapsuleState::Listening { .. } => {
                         KillTimer(self.hwnd, REVISING_TIMER_ID);
                         render_and_present(self.hwnd, &self.state);
                     }
@@ -530,25 +527,6 @@ pub mod win32_capsule {
         }
     }
 
-    unsafe fn current_work_area() -> WorkArea {
-        let mut rect: RECT = std::mem::zeroed();
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0) != 0 {
-            WorkArea {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            }
-        } else {
-            WorkArea {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1032,
-            }
-        }
-    }
-
     unsafe fn render_and_present(hwnd: HWND, state: &CapsuleWindowState) {
         let width = CAPSULE_WIDTH;
         let height = CAPSULE_HEIGHT;
@@ -565,75 +543,47 @@ pub mod win32_capsule {
             }
         }
 
-        let screen_dc = GetDC(null_mut());
-        if screen_dc.is_null() {
+        let Some(mut dib) = TopDownDib::create(width, height) else {
             return;
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(null_mut(), screen_dc);
-            return;
-        }
+        };
+        dib.pixels_mut().copy_from_slice(&bgra);
 
-        let bmi = top_down_bmi32(width, height);
-        let mut bits_ptr: *mut c_void = null_mut();
-        let dib = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            null_mut(),
+        let work_area = current_work_area();
+        let (x, y) = compute_capsule_position(work_area, width, height, CAPSULE_BOTTOM_MARGIN);
+        let dst_pt = POINT { x, y };
+        let src_pt = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        UpdateLayeredWindow(
+            hwnd,
+            dib.screen_dc,
+            &dst_pt,
+            &size,
+            dib.mem_dc,
+            &src_pt,
             0,
+            &blend,
+            ULW_ALPHA,
         );
 
-        if !dib.is_null() && !bits_ptr.is_null() {
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
-            let old_bmp = SelectObject(mem_dc, dib);
-
-            let work_area = current_work_area();
-            let (x, y) =
-                compute_capsule_position(work_area, width, height, CAPSULE_BOTTOM_MARGIN);
-            let dst_pt = POINT { x, y };
-            let src_pt = POINT { x: 0, y: 0 };
-            let size = SIZE {
-                cx: width,
-                cy: height,
-            };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            UpdateLayeredWindow(
-                hwnd,
-                screen_dc,
-                &dst_pt,
-                &size,
-                mem_dc,
-                &src_pt,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
-
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(dib);
-        }
-
-        DeleteDC(mem_dc);
-        ReleaseDC(null_mut(), screen_dc);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 
     /// Renders grayscale-antialiased white Segoe UI text on a black 32-bit DIB to extract clean
@@ -644,44 +594,17 @@ pub mod win32_capsule {
         height: i32,
         font: HFONT,
     ) -> Option<Vec<u8>> {
-        let screen_dc = GetDC(null_mut());
-        if screen_dc.is_null() {
-            return None;
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(null_mut(), screen_dc);
-            return None;
-        }
+        let mut dib = TopDownDib::create(width, height)?;
+        dib.pixels_mut().fill(0);
 
-        let bmi = top_down_bmi32(width, height);
-        let mut bits_ptr: *mut c_void = null_mut();
-        let dib = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            null_mut(),
-            0,
-        );
-        if dib.is_null() || bits_ptr.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
-            return None;
-        }
-
-        let byte_len = (width * height * 4) as usize;
-        std::ptr::write_bytes(bits_ptr as *mut u8, 0, byte_len);
-
-        let old_bmp = SelectObject(mem_dc, dib);
         let old_font = if !font.is_null() {
-            SelectObject(mem_dc, font)
+            SelectObject(dib.mem_dc, font)
         } else {
             null_mut()
         };
 
-        SetBkMode(mem_dc, TRANSPARENT as i32);
-        SetTextColor(mem_dc, 0x00FF_FFFF); // pure white on black
+        SetBkMode(dib.mem_dc, TRANSPARENT as i32);
+        SetTextColor(dib.mem_dc, 0x00FF_FFFF); // pure white on black
 
         let mut text_rect = RECT {
             left: 30,
@@ -691,66 +614,17 @@ pub mod win32_capsule {
         };
         let label_wide: Vec<u16> = label.encode_utf16().collect();
         DrawTextW(
-            mem_dc,
+            dib.mem_dc,
             label_wide.as_ptr(),
             label_wide.len() as i32,
             &mut text_rect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
-        let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
-        let out = slice.to_vec();
-
+        let out = dib.pixels().to_vec();
         if !old_font.is_null() {
-            SelectObject(mem_dc, old_font);
+            SelectObject(dib.mem_dc, old_font);
         }
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(dib);
-        DeleteDC(mem_dc);
-        ReleaseDC(null_mut(), screen_dc);
         Some(out)
-    }
-
-    fn top_down_bmi32(width: i32, height: i32) -> BITMAPINFO {
-        BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [unsafe { std::mem::zeroed() }],
-        }
-    }
-
-    unsafe fn create_segoe_ui_font(height: i32) -> HFONT {
-        let face = to_wide_null("Segoe UI");
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32,
-            (DEFAULT_PITCH | FF_SWISS) as u32,
-            face.as_ptr(),
-        )
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 }

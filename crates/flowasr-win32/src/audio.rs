@@ -79,40 +79,34 @@ impl Pcm16kConverter {
 
     /// Decodes interleaved raw PCM bytes into 16 kHz mono `f32` samples appended to `out`.
     pub fn push_interleaved_bytes(&mut self, bytes: &[u8], out: &mut Vec<f32>) {
-        let frame_bytes = self.format.bytes_per_frame();
+        if self.format.sample_rate_hz == TARGET_SAMPLE_RATE_HZ {
+            Self::decode_mono_frames(self.format, bytes, out);
+            return;
+        }
+        Self::decode_mono_frames(self.format, bytes, &mut self.mono_buf);
+        self.resample_available(out);
+    }
+
+    fn decode_mono_frames(format: AudioInputFormat, bytes: &[u8], dst: &mut Vec<f32>) {
+        let frame_bytes = format.bytes_per_frame();
         if frame_bytes == 0 || bytes.len() < frame_bytes {
             return;
         }
         let num_frames = bytes.len() / frame_bytes;
-        let channels = self.format.channels as usize;
+        let channels = format.channels as usize;
         let inv_channels = 1.0f32 / channels as f32;
-        let sample_bytes = self.format.encoding.bytes_per_sample();
+        let sample_bytes = format.encoding.bytes_per_sample();
 
-        if self.format.sample_rate_hz == TARGET_SAMPLE_RATE_HZ {
-            out.reserve(num_frames);
-            for f in 0..num_frames {
-                let mut sum = 0.0f32;
-                let base = f * frame_bytes;
-                for c in 0..channels {
-                    let s_off = base + c * sample_bytes;
-                    sum += decode_sample(self.format.encoding, &bytes[s_off..s_off + sample_bytes]);
-                }
-                out.push((sum * inv_channels).clamp(-1.0, 1.0));
-            }
-            return;
-        }
-
-        self.mono_buf.reserve(num_frames);
+        dst.reserve(num_frames);
         for f in 0..num_frames {
             let mut sum = 0.0f32;
             let base = f * frame_bytes;
             for c in 0..channels {
                 let s_off = base + c * sample_bytes;
-                sum += decode_sample(self.format.encoding, &bytes[s_off..s_off + sample_bytes]);
+                sum += decode_sample(format.encoding, &bytes[s_off..s_off + sample_bytes]);
             }
-            self.mono_buf.push((sum * inv_channels).clamp(-1.0, 1.0));
+            dst.push((sum * inv_channels).clamp(-1.0, 1.0));
         }
-        self.resample_available(out);
     }
 
     /// Injects `input_frames` of silence (used for `AUDCLNT_BUFFERFLAGS_SILENT`) without reading buffers.
@@ -206,16 +200,41 @@ fn decode_sample(encoding: SampleEncoding, slice: &[u8]) -> f32 {
     }
 }
 
+/// Returns `true` when an `IMMNotificationClient` state-change or removal event should trigger
+/// reopening the active WASAPI microphone capture endpoint.
+///
+/// Filtering against the active capture device ID prevents unrelated playback endpoints (speakers,
+/// HDMI monitors, Bluetooth output) from causing unnecessary microphone close/reopen dropouts.
+pub fn should_reopen_for_device_event(
+    active_capture_device_id: Option<&str>,
+    event_device_id: Option<&str>,
+) -> bool {
+    let Some(ev_id) = event_device_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match active_capture_device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(active_id) => active_id.eq_ignore_ascii_case(ev_id),
+        // Fallback if the active device ID was unavailable: only match Windows capture endpoints
+        // (`{0.0.1.00000000}.*`), ignoring render endpoints (`{0.0.0.00000000}.*`).
+        None => ev_id.starts_with("{0.0.1."),
+    }
+}
+
 #[cfg(windows)]
 pub mod win32_wasapi {
-    use super::{AudioInputFormat, Pcm16kConverter, SampleEncoding};
+    use super::{
+        should_reopen_for_device_event, AudioInputFormat, Pcm16kConverter, SampleEncoding,
+    };
     use flowasr_core::traits::{AudioFrameEvent, AudioStreamHandle, HostError};
     use std::ffi::c_void;
     use std::ptr;
     use std::slice;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Sender};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
     use windows::core::{implement, PCWSTR};
@@ -251,16 +270,27 @@ pub mod win32_wasapi {
     #[implement(IMMNotificationClient)]
     struct CaptureDeviceNotifier {
         device_changed: Arc<AtomicBool>,
+        active_device_id: Arc<Mutex<Option<String>>>,
+    }
+
+    impl CaptureDeviceNotifier {
+        fn handle_endpoint_event(&self, pwstrdeviceid: &PCWSTR) {
+            let event_id = unsafe { pwstrdeviceid.to_string().ok() };
+            let active_id = self.active_device_id.lock().ok().and_then(|g| g.clone());
+            if should_reopen_for_device_event(active_id.as_deref(), event_id.as_deref()) {
+                self.device_changed.store(true, Ordering::Release);
+            }
+        }
     }
 
     #[allow(non_snake_case)]
     impl IMMNotificationClient_Impl for CaptureDeviceNotifier_Impl {
         fn OnDeviceStateChanged(
             &self,
-            _pwstrdeviceid: &PCWSTR,
+            pwstrdeviceid: &PCWSTR,
             _dwnewstate: DEVICE_STATE,
         ) -> windows::core::Result<()> {
-            self.device_changed.store(true, Ordering::Release);
+            self.handle_endpoint_event(pwstrdeviceid);
             Ok(())
         }
 
@@ -268,8 +298,8 @@ pub mod win32_wasapi {
             Ok(())
         }
 
-        fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-            self.device_changed.store(true, Ordering::Release);
+        fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+            self.handle_endpoint_event(pwstrdeviceid);
             Ok(())
         }
 
@@ -346,6 +376,7 @@ pub mod win32_wasapi {
     }
 
     struct ActiveCapture {
+        device_id: Option<String>,
         audio_client: IAudioClient,
         capture_client: IAudioCaptureClient,
         converter: Pcm16kConverter,
@@ -411,8 +442,10 @@ pub mod win32_wasapi {
             };
 
         let device_changed = Arc::new(AtomicBool::new(false));
+        let active_device_id = Arc::new(Mutex::new(None));
         let notifier: IMMNotificationClient = CaptureDeviceNotifier {
             device_changed: Arc::clone(&device_changed),
+            active_device_id: Arc::clone(&active_device_id),
         }
         .into();
         let registered_notifier =
@@ -420,6 +453,9 @@ pub mod win32_wasapi {
 
         let mut active = match open_default_capture(&enumerator) {
             Ok(cap) => {
+                if let Ok(mut guard) = active_device_id.lock() {
+                    *guard = cap.device_id.clone();
+                }
                 let _ = ready_tx.send(Ok(()));
                 cap
             }
@@ -492,7 +528,12 @@ pub mod win32_wasapi {
                 }
 
                 match reopened {
-                    Some(cap) => active = cap,
+                    Some(cap) => {
+                        if let Ok(mut guard) = active_device_id.lock() {
+                            *guard = cap.device_id.clone();
+                        }
+                        active = cap;
+                    }
                     None => {
                         let _ = tx.send(AudioFrameEvent::DeviceError(format!(
                             "Microphone disconnected and no fallback capture device available: {last_err}"
@@ -616,6 +657,32 @@ pub mod win32_wasapi {
         true
     }
 
+    fn initialize_polling_audio_client(
+        audio_client: &IAudioClient,
+        mix_ptr: *const WAVEFORMATEX,
+    ) -> Result<(), String> {
+        unsafe {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                BUFFER_DURATION_100NS,
+                0,
+                mix_ptr,
+                None,
+            )
+        }
+        .map_err(|e| format!("WASAPI Initialize (polling mode) failed: {e}"))
+    }
+
+    fn read_device_id(device: &IMMDevice) -> Option<String> {
+        unsafe {
+            let pwstr = device.GetId().ok()?;
+            let id = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+            id
+        }
+    }
+
     fn open_default_capture(enumerator: &IMMDeviceEnumerator) -> Result<ActiveCapture, String> {
         let device: IMMDevice = unsafe {
             enumerator
@@ -624,7 +691,9 @@ pub mod win32_wasapi {
         }
         .map_err(|e| format!("no default Windows microphone endpoint available: {e}"))?;
 
-        let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        let device_id = read_device_id(&device);
+
+        let mut audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
             .map_err(|e| format!("failed to activate WASAPI IAudioClient: {e}"))?;
 
         let mix_ptr = unsafe { audio_client.GetMixFormat() }
@@ -653,32 +722,21 @@ pub mod win32_wasapi {
                     unsafe {
                         let _ = CloseHandle(handle);
                     }
-                    unsafe {
-                        audio_client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            0,
-                            BUFFER_DURATION_100NS,
-                            0,
-                            mix_ptr,
-                            None,
-                        )
+                    if init_res.is_ok() {
+                        // Event-mode Initialize succeeded before SetEventHandle failed:
+                        // activate a fresh IAudioClient to avoid AUDCLNT_E_ALREADY_INITIALIZED.
+                        audio_client = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+                            format!(
+                                "failed to re-activate WASAPI IAudioClient for polling fallback: {e}"
+                            )
+                        })?;
                     }
-                    .map_err(|e| format!("WASAPI Initialize (polling fallback) failed: {e}"))?;
+                    initialize_polling_audio_client(&audio_client, mix_ptr)?;
                     None
                 }
             }
             _ => {
-                unsafe {
-                    audio_client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        0,
-                        BUFFER_DURATION_100NS,
-                        0,
-                        mix_ptr,
-                        None,
-                    )
-                }
-                .map_err(|e| format!("WASAPI Initialize failed: {e}"))?;
+                initialize_polling_audio_client(&audio_client, mix_ptr)?;
                 None
             }
         };
@@ -690,6 +748,7 @@ pub mod win32_wasapi {
             .map_err(|e| format!("WASAPI IAudioClient::Start failed: {e}"))?;
 
         Ok(ActiveCapture {
+            device_id,
             audio_client,
             capture_client,
             converter,

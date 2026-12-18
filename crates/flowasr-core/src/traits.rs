@@ -8,8 +8,8 @@ use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
-    #[error("operation aborted by Safety Guard")]
-    AbortedBySafetyGuard,
+    #[error("operation aborted by Safety Guard after {completed} completed keystrokes")]
+    AbortedBySafetyGuard { completed: usize },
     #[error("OS hook registration failed: {0}")]
     HookRegistration(String),
     #[error("audio capture failed: {0}")]
@@ -101,6 +101,12 @@ pub trait DesktopHost: Send + Sync {
     /// Informs the host whether a Dictation Session is currently active (controls `Esc` abort capture).
     fn set_session_active(&self, active: bool);
 
+    /// Lock-free check returning `true` when the user pressed `Esc` to cancel the active
+    /// Dictation Session before the controller event loop has drained `HostEvent::CancelRequested`.
+    fn is_session_cancelled(&self) -> bool {
+        false
+    }
+
     /// Enables or disables Safety Guard monitoring (physical keyboard/mouse/focus change).
     fn set_safety_guard_active(&self, active: bool) -> Result<(), HostError>;
 
@@ -109,7 +115,7 @@ pub trait DesktopHost: Send + Sync {
 
     /// Types text into the focused input field with per-character pacing and proper UTF-16
     /// surrogate-pair handling. Never emits bare `Enter`.
-    /// Returns the number of characters injected, or `Err(HostError::AbortedBySafetyGuard)`.
+    /// Returns the number of characters injected, or `Err(HostError::AbortedBySafetyGuard { completed })`.
     fn inject_text_paced(
         &self,
         text: &str,
@@ -118,15 +124,8 @@ pub trait DesktopHost: Send + Sync {
     ) -> Result<usize, HostError>;
 
     /// Sends `count` paced Backspace keystrokes.
-    /// Returns the number sent, or `Err(HostError::AbortedBySafetyGuard)`.
+    /// Returns the number sent, or `Err(HostError::AbortedBySafetyGuard { completed })`.
     fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError>;
-
-    /// Returns the number of characters or Backspaces already delivered by the most recent paced
-    /// operation that returned `Err(HostError::AbortedBySafetyGuard)`, allowing `InjectedBuffer`
-    /// to remain exact even on mid-batch cancellation.
-    fn last_aborted_operation_progress(&self) -> Option<usize> {
-        None
-    }
 
     /// Reads whether launch-on-login auto-start is currently enabled.
     fn get_auto_start(&self) -> Result<bool, HostError>;
@@ -163,17 +162,22 @@ pub trait SecondPassAsr: Send + Sync {
         &self,
         pcm_16k: &[f32],
         vocab: &PersonalVocabulary,
-        draft_hint: Option<&str>,
+        live_stream_hint: Option<&str>,
     ) -> Result<String, InferenceError>;
 }
 
 /// Stage-3 local Revision and Self-Correction engine.
 pub trait RevisionEngine: Send + Sync {
-    fn warm_system_prompt(&self, vocab: &PersonalVocabulary) -> Result<(), InferenceError>;
+    fn warm_system_prompt(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError>;
     fn revise(
         &self,
         raw_transcript: &str,
         vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
     ) -> Result<RevisionOutput, InferenceError>;
 }
 

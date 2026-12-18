@@ -1,32 +1,44 @@
+use std::path::PathBuf;
+
 use flowasr_vulkan::tokenizer::PersonalVocabulary;
 use flowasr_vulkan::{AsrConfig, EngineConfig, Qwen3AsrEngine, Qwen3Engine};
 
-fn asr_model_path() -> String {
-    std::env::var("FLOWASR_QWEN3_ASR_GGUF").unwrap_or_else(|_| {
-        r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\qwen3-asr-0.6b-q4_k.gguf".into()
-    })
+fn bench_root() -> PathBuf {
+    std::env::var_os("FLOWASR_BENCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("flowasr-bench"))
 }
 
-fn llm_1_7b_model_path() -> String {
-    std::env::var("FLOWASR_QWEN3_1_7B_GGUF").unwrap_or_else(|_| {
-        r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\Qwen3-1.7B-Q4_K_M.gguf".into()
-    })
+fn asr_model_path() -> PathBuf {
+    std::env::var_os("FLOWASR_QWEN3_ASR_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bench_root().join("models").join("qwen3-asr-0.6b-q4_k.gguf"))
 }
 
-fn wav_zh() -> String {
-    r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\asr-test\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09\test_wavs\zh.wav".into()
+fn llm_1_7b_model_path() -> PathBuf {
+    std::env::var_os("FLOWASR_QWEN3_1_7B_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bench_root().join("models").join("Qwen3-1.7B-Q4_K_M.gguf"))
 }
 
-fn wav_en() -> String {
-    r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\asr-test\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09\test_wavs\en.wav".into()
+fn wav_zh() -> PathBuf {
+    bench_root().join(
+        "asr-test/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/test_wavs/zh.wav",
+    )
 }
 
-fn wav_test_fix() -> String {
-    r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\asr-test\test_fix.wav".into()
+fn wav_en() -> PathBuf {
+    bench_root().join(
+        "asr-test/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/test_wavs/en.wav",
+    )
 }
 
-fn wav_test_tech() -> String {
-    r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\asr-test\test_tech.wav".into()
+fn wav_test_fix() -> PathBuf {
+    bench_root().join("asr-test/test_fix.wav")
+}
+
+fn wav_test_tech() -> PathBuf {
+    bench_root().join("asr-test/test_tech.wav")
 }
 
 #[test]
@@ -81,7 +93,7 @@ fn radeon_780m_qwen3_asr_coresident_with_1_7b_vram_lifecycle() {
     );
 
     // 3. Execute BOTH ASR and Revision while co-resident in Heap 0
-    let vocab = PersonalVocabulary::default_flowasr();
+    let vocab = PersonalVocabulary::default();
     let asr_out = asr
         .transcribe_wav(wav_test_tech(), &vocab, None)
         .expect("transcribe test_tech.wav while co-resident with Qwen3-1.7B");
@@ -94,7 +106,7 @@ fn radeon_780m_qwen3_asr_coresident_with_1_7b_vram_lifecycle() {
     assert!(asr_out.text.contains("ASR"));
 
     let rev_out = llm
-        .revise("把这个按钮改成蓝色，点击弹出一个确认框，不对，改成绿色吧", &vocab)
+        .revise("把这个按钮改成蓝色，点击弹出一个确认框，不对，改成绿色吧", &vocab, false)
         .expect("run Revision while co-resident with Qwen3-ASR-0.6B");
     assert_eq!(rev_out.text, "把这个按钮改成绿色，点击弹出一个确认框。");
 
@@ -136,7 +148,7 @@ fn radeon_780m_qwen3_asr_coresident_with_1_7b_vram_lifecycle() {
 fn radeon_780m_qwen3_asr_4_reference_wavs_accuracy_vocab_and_sub_300ms() {
     let mut asr = Qwen3AsrEngine::load(asr_model_path(), AsrConfig::default())
         .expect("load Qwen3-ASR-0.6B on Radeon 780M");
-    let vocab = PersonalVocabulary::default_flowasr();
+    let vocab = PersonalVocabulary::default();
 
     // Warm-up GPU pipeline & shader caches on first clip before measuring warm Segment latency.
     let _ = asr
@@ -145,7 +157,7 @@ fn radeon_780m_qwen3_asr_4_reference_wavs_accuracy_vocab_and_sub_300ms() {
 
     // 1. Verify Personal Vocabulary biasing on test_tech.wav:
     let no_vocab_out = asr
-        .transcribe_wav(wav_test_tech(), &PersonalVocabulary::new(Vec::new()), None)
+        .transcribe_wav(wav_test_tech(), &PersonalVocabulary::new(Vec::<String>::new()), None)
         .expect("test_tech without Personal Vocabulary");
     let with_vocab_out = asr
         .transcribe_wav(wav_test_tech(), &vocab, None)
@@ -262,5 +274,84 @@ fn radeon_780m_qwen3_asr_4_reference_wavs_accuracy_vocab_and_sub_300ms() {
     );
 
     asr.unload().expect("clean unload after benchmark");
+    assert_eq!(asr.estimated_vram_bytes(), 0);
+}
+
+#[test]
+#[ignore = "requires host AMD Radeon 780M Vulkan 1.3 GPU, qwen3-asr-0.6b-q4_k.gguf, and benchmark WAVs"]
+fn radeon_780m_qwen3_asr_live_stream_speculative_matches_standard_bit_identically() {
+    let mut asr = Qwen3AsrEngine::load(asr_model_path(), AsrConfig::default())
+        .expect("load Qwen3-ASR-0.6B on Radeon 780M");
+    let vocab = PersonalVocabulary::default();
+
+    // Warm-up shader & pipeline cache
+    let _ = asr
+        .transcribe_wav(wav_zh(), &vocab, None)
+        .expect("warmup transcription");
+
+    // 1. test_tech.wav: compare standard (`None`) vs both a noisy Stage-1 Live Stream hint
+    //    and a near-exact Live Stream hint.
+    let tech_std = asr
+        .transcribe_wav(wav_test_tech(), &vocab, None)
+        .expect("test_tech standard");
+    let tech_noisy_hint = "我想用rust写一个类似type less的本地asr工具延迟控制在一秒以内";
+    let tech_spec_noisy = asr
+        .transcribe_wav(wav_test_tech(), &vocab, Some(tech_noisy_hint))
+        .expect("test_tech with noisy live_stream_hint");
+    let tech_spec_exact = asr
+        .transcribe_wav(wav_test_tech(), &vocab, Some(&tech_std.text))
+        .expect("test_tech with accurate live_stream_hint");
+
+    println!(
+        "[A3/C13 test_tech parity] std={:.1}ms | noisy_hint={:.1}ms | exact_hint={:.1}ms | tokens={}",
+        tech_std.timings.total_ms,
+        tech_spec_noisy.timings.total_ms,
+        tech_spec_exact.timings.total_ms,
+        tech_std.token_ids.len(),
+    );
+    assert_eq!(
+        tech_spec_noisy.token_ids, tech_std.token_ids,
+        "noisy live_stream_hint speculative ASR must produce 100% bit-identical token IDs vs standard"
+    );
+    assert_eq!(tech_spec_noisy.text, tech_std.text);
+    assert_eq!(
+        tech_spec_exact.token_ids, tech_std.token_ids,
+        "accurate live_stream_hint speculative ASR must produce 100% bit-identical token IDs vs standard"
+    );
+    assert_eq!(tech_spec_exact.text, tech_std.text);
+    assert!(
+        tech_spec_noisy.timings.total_ms < 300.0 && tech_spec_exact.timings.total_ms < 300.0,
+        "speculative ASR on test_tech.wav must stay < 300 ms (noisy={:.1}ms, exact={:.1}ms)",
+        tech_spec_noisy.timings.total_ms,
+        tech_spec_exact.timings.total_ms,
+    );
+
+    // 2. test_fix.wav: compare standard (`None`) vs Stage-1 Live Stream hint
+    let fix_std = asr
+        .transcribe_wav(wav_test_fix(), &vocab, None)
+        .expect("test_fix standard");
+    let fix_live_hint = "把这个按钮改成蓝色点击弹出一个确认框不对改成绿色吧";
+    let fix_spec = asr
+        .transcribe_wav(wav_test_fix(), &vocab, Some(fix_live_hint))
+        .expect("test_fix with live_stream_hint");
+
+    println!(
+        "[A3/C13 test_fix  parity] std={:.1}ms | live_hint={:.1}ms | tokens={}",
+        fix_std.timings.total_ms,
+        fix_spec.timings.total_ms,
+        fix_std.token_ids.len(),
+    );
+    assert_eq!(
+        fix_spec.token_ids, fix_std.token_ids,
+        "test_fix live_stream_hint speculative ASR must produce 100% bit-identical token IDs vs standard"
+    );
+    assert_eq!(fix_spec.text, fix_std.text);
+    assert!(
+        fix_spec.timings.total_ms < 300.0,
+        "speculative ASR on test_fix.wav ({:.1}ms) must stay < 300 ms",
+        fix_spec.timings.total_ms,
+    );
+
+    asr.unload().expect("clean unload after parity test");
     assert_eq!(asr.estimated_vram_bytes(), 0);
 }

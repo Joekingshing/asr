@@ -1,11 +1,21 @@
 use std::env;
+use std::path::PathBuf;
 use std::process;
 
-use flowasr_vulkan::tokenizer::{format_qwen3_chat_no_think, PersonalVocabulary};
+use flowasr_vulkan::tokenizer::PersonalVocabulary;
 use flowasr_vulkan::{EngineConfig, Qwen3Engine};
 
-const DEFAULT_MODEL_WIN: &str =
-    r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\Qwen3-1.7B-Q4_K_M.gguf";
+fn default_model_path() -> PathBuf {
+    env::var_os("FLOWASR_QWEN3_1_7B_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::var_os("FLOWASR_BENCH_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| env::temp_dir().join("flowasr-bench"))
+                .join("models")
+                .join("Qwen3-1.7B-Q4_K_M.gguf")
+        })
+}
 
 const BENCH_8_CASES: &[(&str, &str)] = &[
     (
@@ -40,28 +50,29 @@ const BENCH_8_CASES: &[(&str, &str)] = &[
 ];
 
 fn print_usage() {
+    let default_model = default_model_path();
     eprintln!(
         "Usage: qwen3_cli [OPTIONS]\n\
          \n\
          Options:\n\
-           --model <PATH>         Path to Qwen3 GGUF model (default: {DEFAULT_MODEL_WIN})\n\
+           --model <PATH>         Path to Qwen3 GGUF model (default: {})\n\
            --raw <TEXT>           Run a single <raw> Revision prompt on GPU\n\
-           --chat <USER_TEXT>     Run a direct thinking-disabled Qwen3 chat prompt\n\
            --vocab <CSV>          Comma-separated Personal Vocabulary override\n\
+           --shift-enter          Allow newline-separated lists in Revision prompt\n\
            --bench-8-cases        Run the reference 8-case suite (speculative vs standard parity & speedup)\n\
            --no-spec              Disable speculative copy-decoding for --raw / --bench-8-cases\n\
            --max-draft <N>        Max draft tokens per speculative verify batch (default: 15)\n\
            --max-tokens <N>       Max generated tokens (default: 128)\n\
-           --ctx <N>              KV cache context length (default: 2048)"
+           --ctx <N>              KV cache context length (default: 2048)",
+        default_model.display()
     );
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut model_path = DEFAULT_MODEL_WIN.to_string();
+    let mut model_path = default_model_path();
     let mut raw_text: Option<String> = None;
-    let mut chat_text: Option<String> = None;
-    let mut vocab = PersonalVocabulary::default_flowasr();
+    let mut vocab = PersonalVocabulary::default();
     let mut bench_8 = false;
     let mut config = EngineConfig::default();
 
@@ -74,7 +85,7 @@ fn main() {
                     eprintln!("missing value for --model");
                     process::exit(2);
                 }
-                model_path = args[i].clone();
+                model_path = PathBuf::from(&args[i]);
             }
             "--raw" => {
                 i += 1;
@@ -84,26 +95,21 @@ fn main() {
                 }
                 raw_text = Some(args[i].clone());
             }
-            "--chat" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("missing value for --chat");
-                    process::exit(2);
-                }
-                chat_text = Some(args[i].clone());
-            }
             "--vocab" => {
                 i += 1;
                 if i >= args.len() {
                     eprintln!("missing value for --vocab");
                     process::exit(2);
                 }
-                let terms = args[i]
+                let terms: Vec<String> = args[i]
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
                 vocab = PersonalVocabulary::new(terms);
+            }
+            "--shift-enter" => {
+                config.shift_enter_newlines = true;
             }
             "--bench-8-cases" => {
                 bench_8 = true;
@@ -149,7 +155,7 @@ fn main() {
         i += 1;
     }
 
-    if raw_text.is_none() && chat_text.is_none() && !bench_8 {
+    if raw_text.is_none() && !bench_8 {
         bench_8 = true;
     }
     config.initial_vocab = Some(vocab.clone());
@@ -180,7 +186,7 @@ fn main() {
     );
     println!(
         "Model: {} ({} layers, d={}, ffn={}, H={}/{}, hd={}, tied_lm_head={}) | VRAM={:.1} MiB | Load={:.1} ms | PinnedPrefix={} tok ({:.1} ms) | WMMA={}",
-        model_path,
+        model_path.display(),
         hp.block_count,
         hp.embedding_length,
         hp.feed_forward_length,
@@ -195,31 +201,8 @@ fn main() {
         engine.is_wmma_active(),
     );
 
-    if let Some(chat) = chat_text {
-        let prompt = format_qwen3_chat_no_think("You are a helpful assistant.", &chat);
-        match engine.generate_text(&prompt, config.max_new_tokens) {
-            Ok((text, _, t)) => {
-                println!("Output: {}", text.trim());
-                println!(
-                    "Metrics: prompt={} tok, gen={} tok | prefill={:.1} ms | decode={:.1} ms ({:.1} tok/s) | total={:.1} ms | wmma={}",
-                    t.prompt_tokens,
-                    t.generated_tokens,
-                    t.prefill_ms,
-                    t.decode_ms,
-                    t.decode_tok_per_sec,
-                    t.total_ms,
-                    t.wmma_active,
-                );
-            }
-            Err(e) => {
-                eprintln!("Generation error: {e}");
-                process::exit(1);
-            }
-        }
-    }
-
     if let Some(raw) = raw_text {
-        match engine.revise(&raw, &vocab) {
+        match engine.revise(&raw, &vocab, config.shift_enter_newlines) {
             Ok(out) => {
                 let t = &out.timings;
                 println!("Raw:    {raw}");
@@ -263,7 +246,7 @@ fn main() {
 
         for (name, raw) in BENCH_8_CASES {
             let spec_out = if config.speculative_decoding {
-                match engine.revise(raw, &vocab) {
+                match engine.revise(raw, &vocab, config.shift_enter_newlines) {
                     Ok(out) => out,
                     Err(e) => {
                         eprintln!("[{name}] SPECULATIVE ERROR: {e}");
@@ -271,7 +254,7 @@ fn main() {
                     }
                 }
             } else {
-                match engine.revise_standard(raw, &vocab) {
+                match engine.revise_standard(raw, &vocab, config.shift_enter_newlines) {
                     Ok(out) => out,
                     Err(e) => {
                         eprintln!("[{name}] STANDARD ERROR: {e}");
@@ -280,7 +263,7 @@ fn main() {
                 }
             };
             let std_out = if config.speculative_decoding {
-                match engine.revise_standard(raw, &vocab) {
+                match engine.revise_standard(raw, &vocab, config.shift_enter_newlines) {
                     Ok(out) => out,
                     Err(e) => {
                         eprintln!("[{name}] STANDARD ERROR: {e}");

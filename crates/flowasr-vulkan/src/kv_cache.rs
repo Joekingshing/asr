@@ -9,6 +9,7 @@ use crate::{Result, VulkanEngineError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedPrefix {
     pub vocab: PersonalVocabulary,
+    pub shift_enter_newlines: bool,
     pub token_ids: Vec<u32>,
 }
 
@@ -74,10 +75,11 @@ impl KvSequenceState {
         Ok(start)
     }
 
-    /// Pins the currently materialized KV positions `0..token_ids.len()` for `vocab`.
+    /// Pins the currently materialized KV positions `0..token_ids.len()` for `(vocab, shift_enter_newlines)`.
     pub fn pin_current_prefix(
         &mut self,
         vocab: PersonalVocabulary,
+        shift_enter_newlines: bool,
         token_ids: Vec<u32>,
     ) -> Result<()> {
         if token_ids.is_empty() {
@@ -92,7 +94,11 @@ impl KvSequenceState {
                 self.seq_len
             )));
         }
-        self.pinned = Some(PinnedPrefix { vocab, token_ids });
+        self.pinned = Some(PinnedPrefix {
+            vocab,
+            shift_enter_newlines,
+            token_ids,
+        });
         Ok(())
     }
 
@@ -112,10 +118,16 @@ impl KvSequenceState {
         self.pinned.as_ref().map_or(&[], |p| p.token_ids.as_slice())
     }
 
-    pub fn matches_pinned_vocab(&self, vocab: &PersonalVocabulary) -> bool {
-        self.pinned
-            .as_ref()
-            .is_some_and(|p| &p.vocab == vocab && self.seq_len >= p.token_ids.len())
+    pub fn matches_pinned_prefix(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> bool {
+        self.pinned.as_ref().is_some_and(|p| {
+            &p.vocab == vocab
+                && p.shift_enter_newlines == shift_enter_newlines
+                && self.seq_len >= p.token_ids.len()
+        })
     }
 
     /// O(1) rollback to the pinned prefix boundary without touching VRAM contents `[0..pinned_len)`.
@@ -218,9 +230,11 @@ impl KvCache {
     pub fn pin_current_prefix(
         &mut self,
         vocab: PersonalVocabulary,
+        shift_enter_newlines: bool,
         token_ids: Vec<u32>,
     ) -> Result<()> {
-        self.state.pin_current_prefix(vocab, token_ids)
+        self.state
+            .pin_current_prefix(vocab, shift_enter_newlines, token_ids)
     }
 
     pub fn pinned_prefix_len(&self) -> usize {
@@ -235,8 +249,13 @@ impl KvCache {
         self.state.pinned_tokens()
     }
 
-    pub fn matches_pinned_vocab(&self, vocab: &PersonalVocabulary) -> bool {
-        self.state.matches_pinned_vocab(vocab)
+    pub fn matches_pinned_prefix(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> bool {
+        self.state
+            .matches_pinned_prefix(vocab, shift_enter_newlines)
     }
 
     pub fn rollback_to_pinned(&mut self) -> Result<usize> {

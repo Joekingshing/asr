@@ -110,9 +110,9 @@ struct FakeHostState {
     session_active: bool,
     safety_guard_active: bool,
     safety_guard_cancel: bool,
-    last_aborted_progress: Option<usize>,
     mid_backspace_abort: Option<(usize, SafetyGuardEvent, Option<String>)>,
     auto_start: bool,
+    auto_start_error: Option<String>,
     tray_auto_start_checked: bool,
     settings_window_open: bool,
     settings_displayed_hotkey: Option<TriggerHotkey>,
@@ -124,6 +124,7 @@ struct FakeHostState {
     audio_sender: Option<Sender<AudioFrameEvent>>,
     audio_stop_flag: Option<Arc<AtomicBool>>,
     start_audio_error: Option<String>,
+    input_injection_error: Option<String>,
     abort_injection_after_chars: Option<usize>,
 }
 
@@ -131,6 +132,7 @@ struct FakeHostState {
 /// `KeyboardHookPolicy` for fast, zero-GUI seam integration tests.
 pub struct FakeDesktopHost {
     state: Mutex<FakeHostState>,
+    session_cancelled: AtomicBool,
 }
 
 impl FakeDesktopHost {
@@ -138,13 +140,13 @@ impl FakeDesktopHost {
         Self {
             state: Mutex::new(FakeHostState {
                 registered_hotkey: None,
-                hook_policy: KeyboardHookPolicy::new(TriggerHotkey::default().primary_vk()),
+                hook_policy: KeyboardHookPolicy::from_hotkey(&TriggerHotkey::default()),
                 session_active: false,
                 safety_guard_active: false,
                 safety_guard_cancel: false,
-                last_aborted_progress: None,
                 mid_backspace_abort: None,
                 auto_start: false,
+                auto_start_error: None,
                 tray_auto_start_checked: false,
                 settings_window_open: false,
                 settings_displayed_hotkey: None,
@@ -156,8 +158,10 @@ impl FakeDesktopHost {
                 audio_sender: None,
                 audio_stop_flag: None,
                 start_audio_error: None,
+                input_injection_error: None,
                 abort_injection_after_chars: None,
             }),
+            session_cancelled: AtomicBool::new(false),
         }
     }
 
@@ -248,6 +252,9 @@ impl FakeDesktopHost {
             timestamp_ms,
         );
         if let Some(ev) = decision.event.clone() {
+            if matches!(ev, HostEvent::CancelRequested) {
+                self.session_cancelled.store(true, Ordering::Release);
+            }
             if matches!(
                 ev,
                 HostEvent::SafetyGuardTriggered(_) | HostEvent::CancelRequested
@@ -321,6 +328,22 @@ impl FakeDesktopHost {
     pub fn set_start_audio_error(&self, message: Option<String>) {
         self.state.lock().unwrap().start_audio_error = message;
     }
+
+    pub fn set_input_injection_error(&self, message: Option<String>) {
+        self.state.lock().unwrap().input_injection_error = message;
+    }
+
+    pub fn set_auto_start_error(&self, message: Option<String>) {
+        self.state.lock().unwrap().auto_start_error = message;
+    }
+
+    pub fn is_safety_guard_active(&self) -> bool {
+        self.state.lock().unwrap().safety_guard_active
+    }
+
+    pub fn is_session_active_flag(&self) -> bool {
+        self.state.lock().unwrap().session_active
+    }
 }
 
 impl Default for FakeDesktopHost {
@@ -338,7 +361,7 @@ impl HostEventSource for FakeDesktopHost {
 impl DesktopHost for FakeDesktopHost {
     fn register_trigger_hotkey(&self, hotkey: TriggerHotkey) -> Result<(), HostError> {
         let mut st = self.state.lock().unwrap();
-        st.hook_policy.set_trigger_vk(hotkey.primary_vk());
+        st.hook_policy.set_trigger_hotkey(&hotkey);
         if st.settings_window_open {
             st.settings_displayed_hotkey = Some(hotkey.clone());
         }
@@ -348,18 +371,21 @@ impl DesktopHost for FakeDesktopHost {
 
     fn set_session_active(&self, active: bool) {
         let mut st = self.state.lock().unwrap();
-        st.session_active = active;
         if active {
+            self.session_cancelled.store(false, Ordering::Release);
             st.safety_guard_cancel = false;
-            st.last_aborted_progress = None;
         }
+        st.session_active = active;
+    }
+
+    fn is_session_cancelled(&self) -> bool {
+        self.session_cancelled.load(Ordering::Acquire)
     }
 
     fn set_safety_guard_active(&self, active: bool) -> Result<(), HostError> {
         let mut st = self.state.lock().unwrap();
         if active {
             st.safety_guard_cancel = false;
-            st.last_aborted_progress = None;
         }
         st.safety_guard_active = active;
         Ok(())
@@ -383,20 +409,24 @@ impl DesktopHost for FakeDesktopHost {
         shift_enter_newlines: bool,
     ) -> Result<usize, HostError> {
         let mut st = self.state.lock().unwrap();
-        st.last_aborted_progress = None;
+        if let Some(err) = st.input_injection_error.clone() {
+            return Err(HostError::InputInjection(err));
+        }
         let limit = st.abort_injection_after_chars;
         let mut injected = 0usize;
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             if st.safety_guard_cancel {
-                st.last_aborted_progress = Some(injected);
-                return Err(HostError::AbortedBySafetyGuard);
+                return Err(HostError::AbortedBySafetyGuard {
+                    completed: injected,
+                });
             }
             if let Some(max) = limit {
                 if injected >= max {
                     st.safety_guard_cancel = true;
-                    st.last_aborted_progress = Some(injected);
-                    return Err(HostError::AbortedBySafetyGuard);
+                    return Err(HostError::AbortedBySafetyGuard {
+                        completed: injected,
+                    });
                 }
             }
             let normalized = if c == '\r' {
@@ -415,13 +445,14 @@ impl DesktopHost for FakeDesktopHost {
 
     fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError> {
         let mut st = self.state.lock().unwrap();
-        st.last_aborted_progress = None;
+        if let Some(err) = st.input_injection_error.clone() {
+            return Err(HostError::InputInjection(err));
+        }
         let limit = st.abort_injection_after_chars;
         let mut sent = 0usize;
         for _ in 0..count {
             if st.safety_guard_cancel {
-                st.last_aborted_progress = Some(sent);
-                return Err(HostError::AbortedBySafetyGuard);
+                return Err(HostError::AbortedBySafetyGuard { completed: sent });
             }
             if let Some((after, _, _)) = st.mid_backspace_abort {
                 if sent >= after {
@@ -432,15 +463,13 @@ impl DesktopHost for FakeDesktopHost {
                             st.input_box.buffer.push_str(&text);
                         }
                     }
-                    st.last_aborted_progress = Some(sent);
-                    return Err(HostError::AbortedBySafetyGuard);
+                    return Err(HostError::AbortedBySafetyGuard { completed: sent });
                 }
             }
             if let Some(max) = limit {
                 if sent >= max {
                     st.safety_guard_cancel = true;
-                    st.last_aborted_progress = Some(sent);
-                    return Err(HostError::AbortedBySafetyGuard);
+                    return Err(HostError::AbortedBySafetyGuard { completed: sent });
                 }
             }
             st.input_box.apply_backspace(pace);
@@ -449,16 +478,18 @@ impl DesktopHost for FakeDesktopHost {
         Ok(sent)
     }
 
-    fn last_aborted_operation_progress(&self) -> Option<usize> {
-        self.state.lock().unwrap().last_aborted_progress
-    }
-
     fn get_auto_start(&self) -> Result<bool, HostError> {
         Ok(self.state.lock().unwrap().auto_start)
     }
 
     fn set_auto_start(&self, enabled: bool) -> Result<(), HostError> {
         let mut st = self.state.lock().unwrap();
+        if let Some(err) = st.auto_start_error.clone() {
+            if st.settings_window_open {
+                st.settings_auto_start_checked = st.auto_start;
+            }
+            return Err(HostError::System(err));
+        }
         st.auto_start = enabled;
         st.tray_auto_start_checked = enabled;
         if st.settings_window_open {
@@ -491,6 +522,7 @@ impl DesktopHost for FakeDesktopHost {
 pub struct ScriptedStreamingFactory {
     script: Mutex<VecDeque<StreamingUpdate>>,
     flush_segment: Mutex<Option<Segment>>,
+    flush_error: Mutex<Option<String>>,
 }
 
 impl ScriptedStreamingFactory {
@@ -498,6 +530,7 @@ impl ScriptedStreamingFactory {
         Self {
             script: Mutex::new(updates.into()),
             flush_segment: Mutex::new(None),
+            flush_error: Mutex::new(None),
         }
     }
 
@@ -508,11 +541,16 @@ impl ScriptedStreamingFactory {
     pub fn set_flush_segment(&self, segment: Option<Segment>) {
         *self.flush_segment.lock().unwrap() = segment;
     }
+
+    pub fn set_flush_error(&self, message: Option<String>) {
+        *self.flush_error.lock().unwrap() = message;
+    }
 }
 
 struct ScriptedStream {
     updates: VecDeque<StreamingUpdate>,
     flush_segment: Option<Segment>,
+    flush_error: Option<String>,
 }
 
 impl StreamingAsr for ScriptedStream {
@@ -521,12 +559,16 @@ impl StreamingAsr for ScriptedStream {
     }
 
     fn flush_segment(&mut self) -> Result<Option<Segment>, InferenceError> {
+        if let Some(msg) = self.flush_error.take() {
+            return Err(InferenceError::Execution(msg));
+        }
         Ok(self.flush_segment.take())
     }
 
     fn reset(&mut self) {
         self.updates.clear();
         self.flush_segment = None;
+        self.flush_error = None;
     }
 }
 
@@ -534,9 +576,11 @@ impl StreamingAsrFactory for ScriptedStreamingFactory {
     fn create_stream(&self) -> Result<Box<dyn StreamingAsr>, InferenceError> {
         let updates = self.script.lock().unwrap().clone();
         let flush_segment = self.flush_segment.lock().unwrap().clone();
+        let flush_error = self.flush_error.lock().unwrap().clone();
         Ok(Box::new(ScriptedStream {
             updates,
             flush_segment,
+            flush_error,
         }))
     }
 }
@@ -610,6 +654,7 @@ impl FakeInferenceBackend {
                 live_stream_delta: d.into(),
                 completed_segment: None,
                 audio_level: 0.4,
+                ..StreamingUpdate::default()
             })
             .collect();
         Self {
@@ -665,7 +710,11 @@ pub struct StaticRevisionEngine {
 }
 
 impl RevisionEngine for StaticRevisionEngine {
-    fn warm_system_prompt(&self, _vocab: &PersonalVocabulary) -> Result<(), InferenceError> {
+    fn warm_system_prompt(
+        &self,
+        _vocab: &PersonalVocabulary,
+        _shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
         Ok(())
     }
 
@@ -673,6 +722,7 @@ impl RevisionEngine for StaticRevisionEngine {
         &self,
         _raw_transcript: &str,
         _vocab: &PersonalVocabulary,
+        _shift_enter_newlines: bool,
     ) -> Result<RevisionOutput, InferenceError> {
         Ok(self.output.clone())
     }

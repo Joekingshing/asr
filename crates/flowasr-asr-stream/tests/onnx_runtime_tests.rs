@@ -39,14 +39,16 @@ fn onnx_session_returns_io_error_for_missing_file() {
 #[ignore = "requires downloaded sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20 ONNX files"]
 #[test]
 fn real_zipformer_onnx_models_execute_under_150ms_per_window() {
-    let model_dir = std::env::var("FLOWASR_ZIPFORMER_DIR").unwrap_or_else(|_| {
-        if cfg!(windows) {
-            r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20".to_string()
-        } else {
-            "/mnt/c/Users/joe/AppData/Local/Temp/flowasr-bench/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20".to_string()
-        }
-    });
-    let dir = Path::new(&model_dir);
+    let model_dir = std::env::var_os("FLOWASR_ZIPFORMER_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("FLOWASR_BENCH_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("flowasr-bench"))
+                .join("models")
+                .join("sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20")
+        });
+    let dir = model_dir.as_path();
 
     let t0 = Instant::now();
     let enc = OnnxSession::load_file(&dir.join("encoder-epoch-99-avg-1.int8.onnx"), 2)

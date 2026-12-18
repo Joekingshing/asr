@@ -9,6 +9,9 @@ use crate::audio_mel::{
     MelSpectrogram, QWEN3_ASR_CHUNK_FRAMES, QWEN3_ASR_CHUNK_OUTPUT_FRAMES,
 };
 use crate::gguf::{GgmlType, GgufFile, Qwen3AsrHyperParams};
+use crate::gpu_common::{
+    as_bytes, decode_tok_per_sec, upload_f32_vector, upload_matrix, WeightMatrix,
+};
 use crate::kv_cache::KvCache;
 use crate::speculative::{run_speculative_greedy, SpeculativeConfig, SpeculativeTarget};
 use crate::tokenizer::{PersonalVocabulary, Qwen3Tokenizer};
@@ -21,7 +24,7 @@ const MAX_AUDIO_CHUNKS: usize = 32; // up to 32 seconds per Segment
 const MAX_AUDIO_TOKENS: usize = MAX_AUDIO_CHUNKS * QWEN3_ASR_CHUNK_OUTPUT_FRAMES; // 416
 const CONV_CHUNK_BATCH: usize = 2; // bounds im2col scratch to ~27.6 MiB
 const MAX_PREFILL_CHUNK: usize = 512;
-const MAX_SPEC_VERIFY_BATCH: usize = 16; // 1 pending token + up to 15 Stage-1 draft tokens
+const MAX_SPEC_VERIFY_BATCH: usize = 16; // 1 pending token + up to 15 speculative tokens
 const AUDIO_LAYERNORM_EPS: f32 = 1e-5;
 
 const GEMM_FLAG_BIAS: u32 = 1;
@@ -30,12 +33,6 @@ const GEMM_FLAG_GELU: u32 = 2;
 #[inline]
 fn div_ceil(a: u32, b: u32) -> u32 {
     a.div_ceil(b)
-}
-
-fn as_bytes<T: Copy>(val: &T) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts((val as *const T) as *const u8, std::mem::size_of::<T>())
-    }
 }
 
 /// Configuration for loading and running `Qwen3AsrEngine` on the Radeon 780M Vulkan 1.3 GPU.
@@ -152,19 +149,13 @@ pub fn compute_conv_chunk_plan(n_mel_frames: usize) -> ConvChunkPlan {
     }
 }
 
-/// Formats Personal Vocabulary terms (and optional Stage-1 draft hint) into the
-/// Qwen3-ASR system-turn context string that biases recognition toward domain terms.
-pub fn build_asr_context(vocab: &PersonalVocabulary, draft_hint: Option<&str>) -> String {
-    let vocab_part = if vocab.terms.is_empty() {
+/// Formats Personal Vocabulary terms into the Qwen3-ASR system-turn context string
+/// that biases recognition toward domain terms.
+pub fn build_asr_context(vocab: &PersonalVocabulary) -> String {
+    if vocab.is_empty() {
         String::new()
     } else {
-        vocab.terms.join(", ")
-    };
-
-    match draft_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(hint) if !vocab_part.is_empty() => format!("{vocab_part}\n{hint}"),
-        Some(hint) => hint.to_string(),
-        None => vocab_part,
+        vocab.as_prompt_list()
     }
 }
 
@@ -178,10 +169,9 @@ pub fn build_asr_prompt_tokens(
     n_audio_frames: usize,
     vocab: &PersonalVocabulary,
     force_language: Option<&str>,
-    draft_hint: Option<&str>,
     special: AsrSpecialTokenIds,
 ) -> Result<(Vec<u32>, usize)> {
-    let context = build_asr_context(vocab, draft_hint);
+    let context = build_asr_context(vocab);
 
     let mut ids = Vec::with_capacity(n_audio_frames + 64);
     ids.push(special.im_start);
@@ -415,16 +405,16 @@ enum ArgmaxMode {
     AllRows,
 }
 
+#[derive(Clone, Copy)]
+struct AudioSpliceSpan {
+    dst_token_offset: usize,
+    src_frame_offset: usize,
+    count: usize,
+}
+
 // ============================================================================
 // GPU Weight & Pipeline Containers
 // ============================================================================
-
-struct WeightMatrix {
-    buffer: GpuBuffer,
-    ggml_type: GgmlType,
-    in_dim: u32,
-    out_dim: u32,
-}
 
 struct AudioEncoderLayerWeights {
     attn_norm_w: GpuBuffer,
@@ -1400,15 +1390,11 @@ impl Qwen3AsrGpuModel {
             let audio_end = audio_pad_start + n_audio_frames;
             let ov_start = offset.max(audio_pad_start);
             let ov_end = chunk_end.min(audio_end);
-            let splice = if ov_start < ov_end {
-                Some((
-                    ov_start - offset,          // dst token offset inside this chunk
-                    ov_start - audio_pad_start, // src frame offset inside audio_embeds
-                    ov_end - ov_start,          // count of frames to splice
-                ))
-            } else {
-                None
-            };
+            let splice = (ov_start < ov_end).then_some(AudioSpliceSpan {
+                dst_token_offset: ov_start - offset,
+                src_frame_offset: ov_start - audio_pad_start,
+                count: ov_end - ov_start,
+            });
 
             let mode = if is_last {
                 ArgmaxMode::LastOnly
@@ -1462,7 +1448,7 @@ impl Qwen3AsrGpuModel {
     fn forward_llm_batch(
         &mut self,
         tokens: &[u32],
-        audio_splice: Option<(usize, usize, usize)>,
+        audio_splice: Option<AudioSpliceSpan>,
         argmax_mode: ArgmaxMode,
     ) -> Result<Vec<u32>> {
         let m = tokens.len();
@@ -1507,7 +1493,12 @@ impl Qwen3AsrGpuModel {
         self.cmd_embed(cmd, m as u32)?;
 
         // 3. Optional GPU-to-GPU audio embedding splice over <|audio_pad|> positions
-        if let Some((dst_tok_off, src_frame_off, count)) = audio_splice {
+        if let Some(AudioSpliceSpan {
+            dst_token_offset: dst_tok_off,
+            src_frame_offset: src_frame_off,
+            count,
+        }) = audio_splice
+        {
             let row_bytes = (self.hp.llm.embedding_length * 4) as u64;
             // Barrier: embed compute write -> transfer write on dec_x
             let b_c2t = [vk::MemoryBarrier::default()
@@ -2226,12 +2217,12 @@ impl Qwen3AsrEngine {
     }
 
     /// Transcribes a 16 kHz mono PCM Segment on the Radeon 780M GPU with Personal Vocabulary bias
-    /// and an optional Stage-1 `draft_hint` hook (used by Ticket #11).
+    /// and an optional Stage-1 `live_stream_hint` seeding speculative token verification.
     pub fn transcribe_pcm_16k(
         &mut self,
         pcm_16k: &[f32],
         vocab: &PersonalVocabulary,
-        draft_hint: Option<&str>,
+        live_stream_hint: Option<&str>,
     ) -> Result<AsrTranscription> {
         let total_start = Instant::now();
 
@@ -2249,19 +2240,18 @@ impl Qwen3AsrEngine {
         let audio_encoder_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
 
         // Keep the ChatML system context strictly Personal Vocabulary so greedy output is
-        // bit-identical to standard decoding and noisy Stage-1 drafts can never bias recognition.
-        // Instead, use Stage-1's live transcript tokens to seed batched WMMA speculative draft verification!
+        // bit-identical to standard decoding and noisy Stage-1 Live Stream text can never bias recognition.
+        // Instead, use Stage-1's Live Stream tokens to seed batched WMMA speculative verification!
         let (prompt_tokens, audio_pad_start) = build_asr_prompt_tokens(
             &self.tokenizer,
             audio_frames,
             vocab,
             self.config.force_language.as_deref(),
-            None,
             self.special_ids,
         )?;
         let prompt_len = prompt_tokens.len();
 
-        let draft_source_tokens = match draft_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let draft_source_tokens = match live_stream_hint.map(str::trim).filter(|s| !s.is_empty()) {
             Some(hint) => {
                 let encoded = self.tokenizer.encode(hint, false)?;
                 if encoded.is_empty() {
@@ -2293,14 +2283,7 @@ impl Qwen3AsrEngine {
         let (language, text) = parse_asr_output(&raw_text, self.config.force_language.as_deref());
 
         let generated_tokens = token_ids.len();
-        let decode_steps = generated_tokens.saturating_sub(1);
-        let decode_tok_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
-            (decode_steps as f64) / (decode_ms / 1000.0)
-        } else if generated_tokens > 0 && decode_ms > 0.0 {
-            (generated_tokens as f64) / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let decode_tok_per_sec = decode_tok_per_sec(generated_tokens, decode_ms);
 
         Ok(AsrTranscription {
             text,
@@ -2327,67 +2310,16 @@ impl Qwen3AsrEngine {
         &mut self,
         wav_path: impl AsRef<Path>,
         vocab: &PersonalVocabulary,
-        draft_hint: Option<&str>,
+        live_stream_hint: Option<&str>,
     ) -> Result<AsrTranscription> {
         let pcm = load_wav_pcm_16k(wav_path)?;
-        self.transcribe_pcm_16k(&pcm, vocab, draft_hint)
+        self.transcribe_pcm_16k(&pcm, vocab, live_stream_hint)
     }
 }
 
 // ============================================================================
 // Tensor Upload Helpers
 // ============================================================================
-
-fn upload_f32_vector(
-    ctx: &Arc<VulkanContext>,
-    gguf: &GgufFile,
-    name: &str,
-    staging: &mut GpuBuffer,
-) -> Result<GpuBuffer> {
-    let info = gguf
-        .tensor_info(name)
-        .ok_or_else(|| VulkanEngineError::Model(format!("missing tensor '{name}'")))?;
-    if info.ggml_type != GgmlType::F32 {
-        return Err(VulkanEngineError::Model(format!(
-            "expected F32 tensor for '{name}', got {:?}",
-            info.ggml_type
-        )));
-    }
-    let bytes = gguf.read_tensor_bytes(name)?;
-    ctx.upload_bytes_to_device_local(&bytes, staging)
-}
-
-fn upload_matrix(
-    ctx: &Arc<VulkanContext>,
-    gguf: &GgufFile,
-    name: &str,
-    staging: &mut GpuBuffer,
-) -> Result<WeightMatrix> {
-    let info = gguf
-        .tensor_info(name)
-        .ok_or_else(|| VulkanEngineError::Model(format!("missing tensor '{name}'")))?;
-    if info.dims.len() != 2 {
-        return Err(VulkanEngineError::Model(format!(
-            "expected 2D matrix tensor for '{name}', got dims {:?}",
-            info.dims
-        )));
-    }
-    let in_dim = info.dims[0] as u32;
-    let out_dim = info.dims[1] as u32;
-    let ggml_type = info.ggml_type;
-    let total_bytes = info.byte_size;
-
-    let buffer = ctx.upload_streamed_to_device_local(total_bytes, staging, |chunk_cap, write_fn| {
-        gguf.stream_tensor_chunks(name, chunk_cap, |dst_off, chunk| write_fn(dst_off, chunk))
-    })?;
-
-    Ok(WeightMatrix {
-        buffer,
-        ggml_type,
-        in_dim,
-        out_dim,
-    })
-}
 
 /// Uploads a 4D Conv2D weight `[kW=3, kH=3, in_c, out_c]` directly as a 2D `[out_c, in_c*kH*kW]` matrix.
 fn upload_conv2d_matrix(

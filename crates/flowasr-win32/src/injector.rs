@@ -125,51 +125,48 @@ impl PacedInjector {
     }
 
     /// Dispatches planned batches via a custom sink (used both by Win32 `SendInput` and tests),
-    /// checking `cancel_flag` before every individual batch and sleeping `pace` between batches.
-    /// On error, returns `(completed_batches, error)` so callers can keep `InjectedBuffer` exact.
-    pub fn dispatch_batches_with_progress<F>(
-        batches: &[InputBatch],
-        pace: Duration,
-        cancel_flag: &AtomicBool,
-        mut send_batch: F,
-    ) -> Result<usize, (usize, HostError)>
-    where
-        F: FnMut(&InputBatch) -> Result<(), HostError>,
-    {
-        let mut completed = 0usize;
-        for (idx, batch) in batches.iter().enumerate() {
-            if cancel_flag.load(Ordering::Acquire) {
-                return Err((completed, HostError::AbortedBySafetyGuard));
-            }
-            if let Err(err) = send_batch(batch) {
-                return Err((completed, err));
-            }
-            completed += 1;
-
-            let has_more = idx + 1 < batches.len();
-            if has_more && !pace.is_zero() {
-                std::thread::sleep(pace);
-                if cancel_flag.load(Ordering::Acquire) {
-                    return Err((completed, HostError::AbortedBySafetyGuard));
-                }
-            }
-        }
-        Ok(completed)
-    }
-
-    /// Dispatches planned batches via a custom sink (used both by Win32 `SendInput` and tests),
-    /// checking `cancel_flag` before every batch and sleeping `pace` between batches.
+    /// checking `cancel_flag` before every individual batch and sleeping `pace` between batches
+    /// using a high-resolution Windows waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+    /// with scoped `timeBeginPeriod(1)` fallback) so 6 ms pacing is not quantized to 15.6 ms.
+    ///
+    /// On Safety Guard abort, returns `Err(HostError::AbortedBySafetyGuard { completed })` so
+    /// callers can keep `InjectedBuffer` exact without any side-channel state.
     pub fn dispatch_batches<F>(
         batches: &[InputBatch],
         pace: Duration,
         cancel_flag: &AtomicBool,
-        send_batch: F,
+        mut send_batch: F,
     ) -> Result<usize, HostError>
     where
         F: FnMut(&InputBatch) -> Result<(), HostError>,
     {
-        Self::dispatch_batches_with_progress(batches, pace, cancel_flag, send_batch)
-            .map_err(|(_, err)| err)
+        let pacer = if batches.len() > 1 && !pace.is_zero() {
+            Some(HighResPacer::new())
+        } else {
+            None
+        };
+
+        let mut completed = 0usize;
+        for (idx, batch) in batches.iter().enumerate() {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(HostError::AbortedBySafetyGuard { completed });
+            }
+            send_batch(batch)?;
+            completed += 1;
+
+            let has_more = idx + 1 < batches.len();
+            if has_more && !pace.is_zero() {
+                if let Some(ref p) = pacer {
+                    p.sleep(pace);
+                } else {
+                    std::thread::sleep(pace);
+                }
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(HostError::AbortedBySafetyGuard { completed });
+                }
+            }
+        }
+        Ok(completed)
     }
 
     #[cfg(windows)]
@@ -180,20 +177,8 @@ impl PacedInjector {
         shift_enter_newlines: bool,
         cancel_flag: &AtomicBool,
     ) -> Result<usize, HostError> {
-        self.inject_text_paced_with_progress(text, pace, shift_enter_newlines, cancel_flag)
-            .map_err(|(_, err)| err)
-    }
-
-    #[cfg(windows)]
-    pub fn inject_text_paced_with_progress(
-        &self,
-        text: &str,
-        pace: Duration,
-        shift_enter_newlines: bool,
-        cancel_flag: &AtomicBool,
-    ) -> Result<usize, (usize, HostError)> {
         let batches = plan_text_batches(text, shift_enter_newlines);
-        Self::dispatch_batches_with_progress(&batches, pace, cancel_flag, send_batch_win32)
+        Self::dispatch_batches(&batches, pace, cancel_flag, send_batch_win32)
     }
 
     #[cfg(windows)]
@@ -203,19 +188,144 @@ impl PacedInjector {
         pace: Duration,
         cancel_flag: &AtomicBool,
     ) -> Result<usize, HostError> {
-        self.send_backspaces_paced_with_progress(count, pace, cancel_flag)
-            .map_err(|(_, err)| err)
+        let batches = plan_backspace_batches(count);
+        Self::dispatch_batches(&batches, pace, cancel_flag, send_batch_win32)
+    }
+}
+
+/// High-resolution per-character pacer avoiding Windows's default 15.625 ms timer tick quantization.
+#[cfg(windows)]
+struct HighResPacer {
+    inner: HighResPacerInner,
+}
+
+#[cfg(windows)]
+enum HighResPacerInner {
+    WaitableTimer(windows_sys::Win32::Foundation::HANDLE),
+    TimePeriod {
+        hmod: windows_sys::Win32::Foundation::HMODULE,
+        end_period: Option<unsafe extern "system" fn(u32) -> u32>,
+    },
+    PlainSleep,
+}
+
+#[cfg(windows)]
+impl HighResPacer {
+    fn new() -> Self {
+        use crate::win32_util::to_wide_null;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+
+        unsafe {
+            let timer = CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if !timer.is_null() {
+                return Self {
+                    inner: HighResPacerInner::WaitableTimer(timer),
+                };
+            }
+
+            // Fallback on older Windows builds lacking CREATE_WAITABLE_TIMER_HIGH_RESOLUTION:
+            // dynamically load winmm.dll and bracket sleeps with timeBeginPeriod(1)/timeEndPeriod(1).
+            type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+            let dll_name = to_wide_null("winmm.dll");
+            let hmod = LoadLibraryW(dll_name.as_ptr());
+            if !hmod.is_null() {
+                let begin = GetProcAddress(hmod, c"timeBeginPeriod".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<_, TimePeriodFn>(p));
+                let end = GetProcAddress(hmod, c"timeEndPeriod".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<_, TimePeriodFn>(p));
+                if let (Some(begin_fn), Some(end_fn)) = (begin, end) {
+                    if begin_fn(1) == 0 {
+                        return Self {
+                            inner: HighResPacerInner::TimePeriod {
+                                hmod,
+                                end_period: Some(end_fn),
+                            },
+                        };
+                    }
+                }
+                FreeLibrary(hmod);
+            }
+            let _ = null_mut::<std::ffi::c_void>();
+            Self {
+                inner: HighResPacerInner::PlainSleep,
+            }
+        }
     }
 
-    #[cfg(windows)]
-    pub fn send_backspaces_paced_with_progress(
-        &self,
-        count: usize,
-        pace: Duration,
-        cancel_flag: &AtomicBool,
-    ) -> Result<usize, (usize, HostError)> {
-        let batches = plan_backspace_batches(count);
-        Self::dispatch_batches_with_progress(&batches, pace, cancel_flag, send_batch_win32)
+    fn sleep(&self, duration: Duration) {
+        use std::ptr::null;
+        use windows_sys::Win32::System::Threading::{
+            SetWaitableTimer, WaitForSingleObject, INFINITE,
+        };
+
+        match self.inner {
+            HighResPacerInner::WaitableTimer(handle) => {
+                // Negative due time = relative delay in 100-nanosecond ticks.
+                let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+                let due_time = -ticks_100ns;
+                let ok = unsafe { SetWaitableTimer(handle, &due_time, 0, None, null(), 0) };
+                if ok != 0 {
+                    unsafe {
+                        WaitForSingleObject(handle, INFINITE);
+                    }
+                } else {
+                    std::thread::sleep(duration);
+                }
+            }
+            HighResPacerInner::TimePeriod { .. } | HighResPacerInner::PlainSleep => {
+                std::thread::sleep(duration);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResPacer {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary};
+
+        unsafe {
+            match self.inner {
+                HighResPacerInner::WaitableTimer(handle) => {
+                    if !handle.is_null() {
+                        CloseHandle(handle);
+                    }
+                }
+                HighResPacerInner::TimePeriod { hmod, end_period } => {
+                    if let Some(end_fn) = end_period {
+                        let _ = end_fn(1);
+                    }
+                    if !hmod.is_null() {
+                        FreeLibrary(hmod);
+                    }
+                }
+                HighResPacerInner::PlainSleep => {}
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResPacer;
+
+#[cfg(not(windows))]
+impl HighResPacer {
+    fn new() -> Self {
+        Self
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
     }
 }
 

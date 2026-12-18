@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use fancy_regex::Regex;
+pub use flowasr_core::domain::PersonalVocabulary;
 
 use crate::gguf::{GgufFile, GgufValue};
 use crate::{Result, VulkanEngineError};
@@ -11,40 +12,30 @@ const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}
 const TOKEN_TYPE_CONTROL: i32 = 3;
 const TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
-/// User-maintained domain terms and proper nouns supplied to bias Revision spelling/casing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersonalVocabulary {
-    pub terms: Vec<String>,
-}
-
-impl PersonalVocabulary {
-    pub fn new(terms: Vec<String>) -> Self {
-        Self { terms }
-    }
-
-    pub fn default_flowasr() -> Self {
-        Self {
-            terms: vec![
-                "Antigravity".into(),
-                "Typeless".into(),
-                "Rust".into(),
-                "ASR".into(),
-                "grill-with-docs".into(),
-                "sherpa-onnx".into(),
-                "FlowASR".into(),
-            ],
-        }
-    }
-}
+/// Static ChatML suffix closing `<raw>` and opening thinking-disabled assistant generation.
+pub const REVISION_PROMPT_SUFFIX: &str =
+    "</raw><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
 /// Builds the canonical FlowASR Stage-3 Revision system prompt with Personal Vocabulary terms.
-pub fn build_revision_system_prompt(vocab: &PersonalVocabulary) -> String {
-    let vocab_rule = if vocab.terms.is_empty() {
+///
+/// When `shift_enter_newlines` is `false` (default), strictly enforces single-line output so
+/// spoken lists render inline and bare `Enter` is never emitted. When `true`, allows newline-
+/// separated list formatting (which `DesktopHost` injects as `Shift+Enter`).
+pub fn build_revision_system_prompt(
+    vocab: &PersonalVocabulary,
+    shift_enter_newlines: bool,
+) -> String {
+    let line_rule = if shift_enter_newlines {
+        "3. 补全标点，中英文间加空格；涉及分点或清单时可使用换行分隔条目。"
+    } else {
+        "3. 补全标点，中英文间加空格，严格单行输出（不换行）。"
+    };
+    let vocab_rule = if vocab.is_empty() {
         "4. 保持专有名词准确的大小写与拼写。".to_string()
     } else {
         format!(
             "4. 严格按以下词库拼写专有名词：{}。",
-            vocab.terms.join(", ")
+            vocab.as_prompt_list()
         )
     };
 
@@ -53,7 +44,7 @@ pub fn build_revision_system_prompt(vocab: &PersonalVocabulary) -> String {
 规则：\n\
 1. 删除口癖（嗯、啊、呃、那个、就是说）和重复结巴。\n\
 2. 口误修正：后文用“不对/不不不/改成/不要了”修正前文时，直接改写前文并彻底删除纠错话语；若明确要取消整句（如“算了全删掉/不要了”），只输出 [CLEAR]。\n\
-3. 补全标点，中英文间加空格，严格单行输出（不换行）。\n\
+{line_rule}\n\
 {vocab_rule}\n\
 示例1：<raw>嗯把颜色改成红色，然后保存，不对，改成蓝色吧</raw> => 把颜色改成蓝色，然后保存。\n\
 示例2：<raw>帮我用 rust 写个 python 脚本</raw> => 帮我用 Rust 写个 Python 脚本。\n\
@@ -69,8 +60,12 @@ pub fn format_qwen3_chat_no_think(system: &str, user: &str) -> String {
 }
 
 /// Formats a `<raw>` Revision prompt for Qwen3 with thinking disabled.
-pub fn format_revision_prompt(raw_transcript: &str, vocab: &PersonalVocabulary) -> String {
-    let sys = build_revision_system_prompt(vocab);
+pub fn format_revision_prompt(
+    raw_transcript: &str,
+    vocab: &PersonalVocabulary,
+    shift_enter_newlines: bool,
+) -> String {
+    let sys = build_revision_system_prompt(vocab, shift_enter_newlines);
     let user = format!("<raw>{raw_transcript}</raw>");
     format_qwen3_chat_no_think(&sys, &user)
 }
@@ -292,8 +287,12 @@ impl Qwen3Tokenizer {
     }
 
     /// Encodes the static Revision prompt prefix up to `<raw>` (for KV cache pinning in Ticket #9).
-    pub fn encode_revision_prefix(&self, vocab: &PersonalVocabulary) -> Result<Vec<u32>> {
-        let sys = build_revision_system_prompt(vocab);
+    pub fn encode_revision_prefix(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<Vec<u32>> {
+        let sys = build_revision_system_prompt(vocab, shift_enter_newlines);
         let prefix = format!("<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n<raw>");
         self.encode(&prefix, true)
     }
@@ -304,13 +303,11 @@ impl Qwen3Tokenizer {
         &self,
         raw_transcript: &str,
         vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
     ) -> Result<Vec<u32>> {
-        let mut ids = self.encode_revision_prefix(vocab)?;
+        let mut ids = self.encode_revision_prefix(vocab, shift_enter_newlines)?;
         let transcript_ids = self.encode(raw_transcript, false)?;
-        let suffix_ids = self.encode(
-            "</raw><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-            true,
-        )?;
+        let suffix_ids = self.encode(REVISION_PROMPT_SUFFIX, true)?;
         ids.extend_from_slice(&transcript_ids);
         ids.extend_from_slice(&suffix_ids);
         Ok(ids)

@@ -6,6 +6,8 @@ pub mod injector;
 pub mod safety_guard;
 pub mod settings_window;
 pub mod tray;
+#[cfg(windows)]
+pub(crate) mod win32_util;
 
 #[cfg(windows)]
 pub mod host {
@@ -17,12 +19,10 @@ pub mod host {
     use crate::tray::win32_tray::{SystemTray, TrayMessenger};
     use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
     use flowasr_core::traits::{AudioStreamHandle, DesktopHost, HostError};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
     use std::time::Duration;
-
-    const NO_ABORTED_PROGRESS: usize = usize::MAX;
 
     /// Native Windows 11 implementation of the `DesktopHost` seam.
     pub struct Win32DesktopHost {
@@ -31,7 +31,6 @@ pub mod host {
         _hook_guard: KeyboardHookGuard,
         _safety_guard_hooks: SafetyGuardHooks,
         injector: PacedInjector,
-        last_aborted_progress: AtomicUsize,
         tray_messenger: TrayMessenger,
         autostart: AutoStartRegistry,
     }
@@ -75,7 +74,6 @@ pub mod host {
                 _hook_guard: hook_guard,
                 _safety_guard_hooks: safety_guard_hooks,
                 injector: PacedInjector::new(),
-                last_aborted_progress: AtomicUsize::new(NO_ABORTED_PROGRESS),
                 tray_messenger,
                 autostart,
             });
@@ -93,6 +91,11 @@ pub mod host {
             &self.safety_guard
         }
 
+        /// Exposes the shared lock-free keyboard hook state for diagnostic/seam testing.
+        pub fn hook_shared_state(&self) -> &Arc<HookSharedState> {
+            &self.hook_shared
+        }
+
         /// Requests the System Tray message loop to exit cleanly.
         pub fn request_tray_shutdown(&self) {
             self.tray_messenger.request_shutdown();
@@ -102,27 +105,30 @@ pub mod host {
     impl DesktopHost for Win32DesktopHost {
         fn register_trigger_hotkey(&self, hotkey: TriggerHotkey) -> Result<(), HostError> {
             self.hook_shared
-                .trigger_vk
-                .store(hotkey.primary_vk(), Ordering::Release);
+                .trigger_hotkey_encoded
+                .store(hotkey.encode_atomic(), Ordering::Release);
             self.tray_messenger.sync_hotkey(&hotkey);
             Ok(())
         }
 
         fn set_session_active(&self, active: bool) {
+            if active {
+                self.hook_shared
+                    .session_cancelled
+                    .store(false, Ordering::Release);
+                self.safety_guard.reset_cancel();
+            }
             self.hook_shared
                 .session_active
                 .store(active, Ordering::Release);
-            if active {
-                self.safety_guard.reset_cancel();
-                self.last_aborted_progress
-                    .store(NO_ABORTED_PROGRESS, Ordering::Release);
-            }
+        }
+
+        fn is_session_cancelled(&self) -> bool {
+            self.hook_shared.session_cancelled.load(Ordering::Acquire)
         }
 
         fn set_safety_guard_active(&self, active: bool) -> Result<(), HostError> {
             if active {
-                self.last_aborted_progress
-                    .store(NO_ABORTED_PROGRESS, Ordering::Release);
                 self.safety_guard.arm(current_foreground_hwnd());
             } else {
                 self.safety_guard.disarm();
@@ -140,41 +146,17 @@ pub mod host {
             pace: Duration,
             shift_enter_newlines: bool,
         ) -> Result<usize, HostError> {
-            self.last_aborted_progress
-                .store(NO_ABORTED_PROGRESS, Ordering::Release);
-            self.injector
-                .inject_text_paced_with_progress(
-                    text,
-                    pace,
-                    shift_enter_newlines,
-                    self.safety_guard.cancel_flag(),
-                )
-                .map_err(|(completed, err)| {
-                    if matches!(err, HostError::AbortedBySafetyGuard) {
-                        self.last_aborted_progress
-                            .store(completed, Ordering::Release);
-                    }
-                    err
-                })
+            self.injector.inject_text_paced(
+                text,
+                pace,
+                shift_enter_newlines,
+                self.safety_guard.cancel_flag(),
+            )
         }
 
         fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError> {
-            self.last_aborted_progress
-                .store(NO_ABORTED_PROGRESS, Ordering::Release);
             self.injector
-                .send_backspaces_paced_with_progress(count, pace, self.safety_guard.cancel_flag())
-                .map_err(|(completed, err)| {
-                    if matches!(err, HostError::AbortedBySafetyGuard) {
-                        self.last_aborted_progress
-                            .store(completed, Ordering::Release);
-                    }
-                    err
-                })
-        }
-
-        fn last_aborted_operation_progress(&self) -> Option<usize> {
-            let val = self.last_aborted_progress.load(Ordering::Acquire);
-            (val != NO_ABORTED_PROGRESS).then_some(val)
+                .send_backspaces_paced(count, pace, self.safety_guard.cancel_flag())
         }
 
         fn get_auto_start(&self) -> Result<bool, HostError> {
@@ -182,7 +164,12 @@ pub mod host {
         }
 
         fn set_auto_start(&self, enabled: bool) -> Result<(), HostError> {
-            self.autostart.set_enabled_for_current_exe(enabled)?;
+            if let Err(err) = self.autostart.set_enabled_for_current_exe(enabled) {
+                // Revert any optimistic Settings checkbox / tray visual state to match real registry state.
+                let actual = self.autostart.is_enabled().unwrap_or(!enabled);
+                self.tray_messenger.sync_auto_start(actual);
+                return Err(err);
+            }
             self.tray_messenger.sync_auto_start(enabled);
             Ok(())
         }

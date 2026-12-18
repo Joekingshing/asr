@@ -33,11 +33,11 @@ fn vulkan_gpu_backend_conforms_to_core_traits_and_reports_unloaded_cleanly() {
         Err(InferenceError::ModelNotLoaded(_))
     ));
     assert!(matches!(
-        backend.warm_system_prompt(&vocab),
+        backend.warm_system_prompt(&vocab, false),
         Err(InferenceError::ModelNotLoaded(_))
     ));
     assert!(matches!(
-        backend.revise("测试", &vocab),
+        backend.revise("测试", &vocab, false),
         Err(InferenceError::ModelNotLoaded(_))
     ));
 }

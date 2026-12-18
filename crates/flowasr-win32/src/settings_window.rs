@@ -81,6 +81,7 @@ pub mod win32_settings {
         ID_CTRL_AUTOSTART_CHECKBOX, ID_CTRL_HOTKEY_BUTTON,
     };
     use crate::tray::win32_tray::create_programmatic_tray_icon;
+    use crate::win32_util::{create_segoe_ui_font, current_work_area, to_wide_null};
     use flowasr_core::domain::{HostEvent, TriggerHotkey};
     use flowasr_core::traits::HostError;
     use std::ffi::c_void;
@@ -92,10 +93,9 @@ pub mod win32_settings {
         FreeLibrary, GetLastError, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, FF_SWISS, FW_NORMAL,
-        FW_SEMIBOLD, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, SelectObject,
+        SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DT_LEFT, DT_NOPREFIX,
+        DT_SINGLELINE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
@@ -103,14 +103,13 @@ pub mod win32_settings {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
         GetClientRect, GetWindowLongPtrW, LoadCursorW, RegisterClassW, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-        BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CREATESTRUCTW,
-        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW,
-        SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
-        WM_KEYDOWN, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION,
-        WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-        WS_VISIBLE,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK,
+        BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW,
+        CS_VREDRAW, GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, SW_RESTORE,
+        SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+        WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT,
+        WM_SETFONT, WM_SETICON, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     /// Private message posted by `WH_KEYBOARD_LL` (or tests) when a physical key is captured
@@ -697,34 +696,14 @@ pub mod win32_settings {
     }
 
     unsafe fn centered_work_area_position(width: i32, height: i32) -> (i32, i32) {
-        let mut wa: RECT = std::mem::zeroed();
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut RECT).cast(), 0) != 0 {
-            let x = wa.left + ((wa.right - wa.left) - width) / 2;
-            let y = wa.top + ((wa.bottom - wa.top) - height) / 2;
-            (x, y)
-        } else {
-            (200, 200)
-        }
+        let wa = current_work_area();
+        let x = wa.left + (wa.width() - width) / 2;
+        let y = wa.top + (wa.height() - height) / 2;
+        (x, y)
     }
 
     unsafe fn create_segoe_font(height: i32, weight: i32) -> HFONT {
-        let face = to_wide_null("Segoe UI");
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_SWISS) as u32,
-            face.as_ptr(),
-        )
+        create_segoe_ui_font(height, weight, CLEARTYPE_QUALITY as u32)
     }
 
     /// Best-effort Windows 11 DWM rounded corner preference via system `dwmapi.dll`.
@@ -750,9 +729,5 @@ pub mod win32_settings {
             );
         }
         FreeLibrary(hmod);
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 }

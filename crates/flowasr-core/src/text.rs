@@ -151,7 +151,39 @@ fn find_best_vocab_match<'a>(
 fn is_cjk_fullwidth_punctuation(c: char) -> bool {
     matches!(
         c,
-        '，' | '。' | '：' | '；' | '！' | '？' | '、' | '（' | '「' | '『' | '【'
+        '，' | '。'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '、'
+            | '（'
+            | '）'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '〈'
+            | '〉'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0x3000..=0x303F // CJK Symbols and Punctuation
+            | 0xFF00..=0xFFEF // Halfwidth and Fullwidth Forms
     )
 }
 
@@ -357,22 +389,22 @@ pub fn join_session_transcript(committed: &str, next_segment: &str) -> String {
         return next.to_string();
     }
 
-    let left_needs_no_space = committed
-        .chars()
-        .last()
+    let left_char = committed.chars().last();
+    let right_char = next.chars().next();
+
+    let left_needs_no_space = left_char
         .map(|c| c.is_whitespace() || is_cjk_fullwidth_punctuation(c))
         .unwrap_or(true);
-    let right_needs_no_space = next
-        .chars()
-        .next()
+    let right_needs_no_space = right_char
         .map(|c| {
             c.is_whitespace()
                 || is_cjk_fullwidth_punctuation(c)
-                || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | ')')
         })
         .unwrap_or(true);
+    let both_cjk = left_char.is_some_and(is_cjk_char) && right_char.is_some_and(is_cjk_char);
 
-    if left_needs_no_space || right_needs_no_space {
+    if left_needs_no_space || right_needs_no_space || both_cjk {
         format!("{committed}{next}")
     } else {
         format!("{committed} {next}")

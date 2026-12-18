@@ -3,7 +3,6 @@ use flowasr_core::domain::{
     CapsuleState, HostEvent, Segment, SessionPhase, StreamingUpdate, TriggerHotkey, TriggerKey,
     TriggerMode, FLOWASR_INJECT_MAGIC, VK_ESCAPE_CODE,
 };
-use flowasr_core::placeholder::PlaceholderInferenceBackend;
 use flowasr_core::session::DictationController;
 use flowasr_core::testing::{FakeDesktopHost, FakeInferenceBackend, SimulatedKeystroke};
 use flowasr_core::traits::DesktopHost;
@@ -352,37 +351,42 @@ fn safety_guard_abort_and_live_settings_updates_flow_through_desktop_host() {
 }
 
 #[test]
-fn placeholder_inference_backend_streams_bilingual_and_emoji_text_for_walking_skeleton() {
+fn streaming_bilingual_and_emoji_surrogates_inject_cleanly_through_inference_seam() {
     let config = AppConfig::default();
     let host = Arc::new(FakeDesktopHost::new());
-    let backend = Arc::new(PlaceholderInferenceBackend::default());
+    let backend = Arc::new(FakeInferenceBackend::with_live_stream_deltas([
+        "你好，",
+        "FlowASR ",
+        "🚀",
+        " 本地听写测试",
+    ]));
     let mut controller =
         DictationController::new(config, host.clone(), backend).expect("init");
 
     host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
     controller.drain_events(&host).expect("start");
 
-    for _ in 0..8 {
+    for _ in 0..4 {
         host.push_audio_frame(vec![0.0; 160]);
     }
-    controller.pump_audio().expect("pump placeholder stream");
+    controller.pump_audio().expect("pump bilingual stream");
 
     let input = host.input_box_snapshot();
     assert!(!input.text().is_empty());
     assert_eq!(input.raw_enter_count(), 0);
     assert!(
         input.text().chars().any(|c| c as u32 > 0xFFFF),
-        "placeholder Live Stream should exercise non-BMP UTF-16 surrogate pairs: {}",
+        "Live Stream should exercise non-BMP UTF-16 surrogate pairs: {}",
         input.text()
     );
     assert!(
         input.text().contains("FlowASR"),
-        "placeholder Live Stream should include English text: {}",
+        "Live Stream should include English text: {}",
         input.text()
     );
     assert!(
         input.text().chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-        "placeholder Live Stream should include Chinese text: {}",
+        "Live Stream should include Chinese text: {}",
         input.text()
     );
 }
@@ -403,6 +407,7 @@ fn continuous_streaming_splits_multiple_segments_tracks_live_amplitude_and_flush
         live_stream_delta: "你好".to_string(),
         completed_segment: None,
         audio_level: 0.72,
+        ..StreamingUpdate::default()
     });
     backend.streaming_factory().enqueue_update(StreamingUpdate {
         live_stream_delta: "世界".to_string(),
@@ -412,11 +417,13 @@ fn continuous_streaming_splits_multiple_segments_tracks_live_amplitude_and_flush
             live_stream_text: "你好世界".to_string(),
         }),
         audio_level: 0.01,
+        ..StreamingUpdate::default()
     });
     backend.streaming_factory().enqueue_update(StreamingUpdate {
         live_stream_delta: "改成绿色".to_string(),
         completed_segment: None,
         audio_level: 0.55,
+        ..StreamingUpdate::default()
     });
     // Final syllable "吧" is decoded when tail padding flushes the stream on session stop.
     backend.streaming_factory().set_flush_segment(Some(Segment {
@@ -465,11 +472,16 @@ fn continuous_streaming_splits_multiple_segments_tracks_live_amplitude_and_flush
 
     assert_eq!(controller.phase(), SessionPhase::Idle);
     assert_eq!(controller.live_audio_level(), 0.0);
-    assert_eq!(host.input_box_snapshot().text(), "你好世界 改成绿色吧");
+    assert_eq!(host.input_box_snapshot().text(), "你好世界改成绿色吧");
+    assert_eq!(
+        host.input_box_snapshot().backspace_count(),
+        0,
+        "adjacent CJK segments must join without spurious ASCII spaces or unnecessary Backspaces"
+    );
 
     let completed = controller.last_completed_session().expect("completed session");
     assert_eq!(completed.segments_completed, 2);
-    assert_eq!(completed.injected_buffer.as_str(), "你好世界 改成绿色吧");
+    assert_eq!(completed.injected_buffer.as_str(), "你好世界改成绿色吧");
 
     let segments = controller.last_completed_segments();
     assert_eq!(segments.len(), 2);
@@ -520,6 +532,7 @@ fn long_silence_auto_stop_is_disabled_by_default_and_stops_toggle_session_when_c
         live_stream_delta: "第一句".to_string(),
         completed_segment: None,
         audio_level: 0.45,
+        ..StreamingUpdate::default()
     });
     // Frames 1..=3: 1.5s of silence (< 2s threshold)
     for _ in 0..3 {
@@ -527,6 +540,7 @@ fn long_silence_auto_stop_is_disabled_by_default_and_stops_toggle_session_when_c
             live_stream_delta: String::new(),
             completed_segment: None,
             audio_level: 0.005,
+            ..StreamingUpdate::default()
         });
     }
     // Frame 4: speech again (0.2s) -> resets silence clock!
@@ -534,6 +548,7 @@ fn long_silence_auto_stop_is_disabled_by_default_and_stops_toggle_session_when_c
         live_stream_delta: "第二句".to_string(),
         completed_segment: None,
         audio_level: 0.30,
+        ..StreamingUpdate::default()
     });
     // Remaining frames default to StreamingUpdate::default() (audio_level = 0.0).
     backend2.streaming_factory().set_flush_segment(Some(Segment {
@@ -613,6 +628,11 @@ fn microphone_disconnect_error_and_unexpected_stream_end_recover_cleanly_without
     assert!(controller.active_session().is_none());
     assert!(host.is_audio_capture_stopped());
     assert_eq!(controller.live_audio_level(), 0.0);
+    assert_eq!(
+        host.last_capsule_state(),
+        Some(CapsuleState::Hidden),
+        "DeviceError must hide the capsule cleanly (never leave a stuck error pill on screen)"
+    );
     assert!(host
         .notifications()
         .iter()
@@ -804,16 +824,19 @@ fn capsule_transitions_across_session_start_live_amplitude_revision_completion_a
             live_stream_delta: "hi".to_string(),
             completed_segment: None,
             audio_level: 0.25,
+            ..StreamingUpdate::default()
         },
         StreamingUpdate {
             live_stream_delta: " there".to_string(),
             completed_segment: None,
             audio_level: 1.5, // out-of-range amplitude must clamp to 1.0
+            ..StreamingUpdate::default()
         },
         StreamingUpdate {
             live_stream_delta: "".to_string(),
             completed_segment: None,
             audio_level: f32::NAN, // NaN amplitude must sanitize to 0.0
+            ..StreamingUpdate::default()
         },
     ]));
     let mut controller =

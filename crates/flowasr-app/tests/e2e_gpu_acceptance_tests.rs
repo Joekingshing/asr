@@ -12,14 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn bench_root() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FLOWASR_BENCH_DIR") {
-        return PathBuf::from(explicit);
-    }
-    if cfg!(windows) {
-        PathBuf::from(r"C:\Users\joe\AppData\Local\Temp\flowasr-bench")
-    } else {
-        PathBuf::from("/mnt/c/Users/joe/AppData/Local/Temp/flowasr-bench")
-    }
+    std::env::var_os("FLOWASR_BENCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("flowasr-bench"))
 }
 
 fn real_model_paths() -> ModelPathsConfig {
@@ -107,7 +102,11 @@ fn radeon_780m_full_pipeline_test_fix_and_test_tech_under_1s() {
     let _ = backend
         .revision_engine()
         .unwrap()
-        .revise("今天天气不错我们去散步吧", &config.personal_vocabulary)
+        .revise(
+            "今天天气不错我们去散步吧",
+            &config.personal_vocabulary,
+            config.shift_enter_newlines,
+        )
         .expect("warmup Revision");
 
     // ------------------------------------------------------------------------

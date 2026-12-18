@@ -15,7 +15,3 @@ thiserror.workspace = true
 [[bin]]
 name = "qwen3_cli"
 path = "src/bin/qwen3_cli.rs"
-
-[[bin]]
-name = "qwen3_asr_cli"
-path = "src/bin/qwen3_asr_cli.rs"

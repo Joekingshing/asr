@@ -200,8 +200,12 @@ impl LocalPipelineBackend {
             second_pass_asr_model: asr_path_opt,
             revision_model: revision_path_opt,
             initial_vocab: config.personal_vocabulary.clone(),
+            shift_enter_newlines: config.shift_enter_newlines,
             asr_config: AsrConfig::default(),
-            revision_config: EngineConfig::default(),
+            revision_config: EngineConfig {
+                shift_enter_newlines: config.shift_enter_newlines,
+                ..EngineConfig::default()
+            },
         });
 
         Self {
