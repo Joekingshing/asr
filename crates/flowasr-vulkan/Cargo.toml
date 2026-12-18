@@ -1,0 +1,16 @@
+[package]
+name = "flowasr-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Vulkan 1.3 RDNA 3 Qwen3 GPU inference engine for FlowASR"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+fancy-regex = "0.11"
+half = "2"
+thiserror.workspace = true
+
+[[bin]]
+name = "qwen3_cli"
+path = "src/bin/qwen3_cli.rs"

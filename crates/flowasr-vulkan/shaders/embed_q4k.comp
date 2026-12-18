@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TokenIds { uint token_ids[]; };
+layout(set = 0, binding = 1) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint n_embd;
+    uint n_tokens;
+} pc;
+
+uint scale_byte(uint s0, uint s1, uint s2, uint idx) {
+    uint word = (idx < 4u) ? s0 : ((idx < 8u) ? s1 : s2);
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void unpack_scale_min(uint j, uint s0, uint s1, uint s2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = scale_byte(s0, s1, s2, j) & 63u;
+        mn = scale_byte(s0, s1, s2, j + 4u) & 63u;
+    } else {
+        uint b_hi = scale_byte(s0, s1, s2, j + 4u);
+        uint b_sc = scale_byte(s0, s1, s2, j - 4u);
+        uint b_m  = scale_byte(s0, s1, s2, j);
+        sc = (b_hi & 0x0Fu) | ((b_sc >> 6u) << 4u);
+        mn = (b_hi >> 4u)   | ((b_m  >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint block_in_row = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    if (tok_idx >= pc.n_tokens) return;
+
+    uint num_blocks_per_row = pc.n_embd >> 8u;
+    if (block_in_row >= num_blocks_per_row) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    if (tid >= 32u) return;
+
+    uint c = tid >> 3u;     // 0..3 chunk
+    uint w_idx = tid & 7u;  // 0..7 uint32 in chunk
+
+    uint token_id = token_ids[tok_idx];
+    uint wbase = (token_id * num_blocks_per_row + block_in_row) * 36u;
+
+    vec2 dm = unpackHalf2x16(weights[wbase]);
+    uint s0 = weights[wbase + 1u];
+    uint s1 = weights[wbase + 2u];
+    uint s2 = weights[wbase + 3u];
+
+    uint sc1, m1, sc2, m2;
+    unpack_scale_min(c * 2u,      s0, s1, s2, sc1, m1);
+    unpack_scale_min(c * 2u + 1u, s0, s1, s2, sc2, m2);
+
+    float d1   = dm.x * float(sc1);
+    float min1 = dm.y * float(m1);
+    float d2   = dm.x * float(sc2);
+    float min2 = dm.y * float(m2);
+
+    uint qword = weights[wbase + 4u + c * 8u + w_idx];
+    uint out_base = tok_idx * pc.n_embd + block_in_row * 256u + c * 64u + w_idx * 4u;
+
+    for (uint k = 0u; k < 4u; ++k) {
+        uint b = (qword >> (k * 8u)) & 0xFFu;
+        out_data[out_base + k]        = d1 * float(b & 0x0Fu) - min1;
+        out_data[out_base + 32u + k]  = d2 * float(b >> 4u)   - min2;
+    }
+}

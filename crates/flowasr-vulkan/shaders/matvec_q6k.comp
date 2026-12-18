@@ -1,0 +1,144 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Q6_K matrix-vector & batched-token matrix-matrix multiply:
+// Y[m, row] = sum_{k=0..K-1} X[m, k] * dequant_q6k(W[row, k])
+// Processes up to TILE_M = 8 tokens per workgroup for prefill; dedicated fast path for decode (tile_m == 1).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint16_t weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N;
+    uint M;
+    uint row_stride;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg_val = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sg_val;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = sg_val;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        total += s_sg[s];
+    }
+    barrier();
+    return total;
+}
+
+uint load_u8(uint h_base, uint byte_off) {
+    uint w = uint(weights[h_base + (byte_off >> 1u)]);
+    return ((byte_off & 1u) == 0u) ? (w & 0xFFu) : (w >> 8u);
+}
+
+int load_i8(uint h_base, uint byte_off) {
+    return bitfieldExtract(int(load_u8(h_base, byte_off)), 0, 8);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * pc.row_stride + gl_WorkGroupID.x;
+    if (row >= pc.N) return;
+
+    uint m_start = gl_WorkGroupID.z * 8u;
+    if (m_start >= pc.M) return;
+    uint tile_m = min(8u, pc.M - m_start);
+
+    uint tid = gl_LocalInvocationID.x;
+    uint half_idx = tid >> 5u; // 0 or 1
+    uint l = tid & 31u;        // 0..31
+    uint is = l >> 4u;         // 0 or 1
+
+    uint ql_base = half_idx * 64u;
+    uint qh_base = 128u + half_idx * 32u;
+    uint sc_base = 192u + half_idx * 8u;
+
+    uint num_blocks = pc.K >> 8u; // K / 256
+    uint row_block_base = row * num_blocks;
+
+    if (tile_m == 1u) {
+        uint x_row_base = m_start * pc.K;
+        float acc = 0.0;
+        for (uint b = 0u; b < num_blocks; ++b) {
+            uint h_base = (row_block_base + b) * 105u;
+
+            uint ql_lo = load_u8(h_base, ql_base + l);
+            uint ql_hi = load_u8(h_base, ql_base + l + 32u);
+            uint qh_b  = load_u8(h_base, qh_base + l);
+
+            int q1 = int((ql_lo & 0x0Fu) | ((qh_b & 0x03u) << 4u)) - 32;
+            int q2 = int((ql_hi & 0x0Fu) | (((qh_b >> 2u) & 0x03u) << 4u)) - 32;
+            int q3 = int((ql_lo >> 4u)   | (((qh_b >> 4u) & 0x03u) << 4u)) - 32;
+            int q4 = int((ql_hi >> 4u)   | (((qh_b >> 6u) & 0x03u) << 4u)) - 32;
+
+            float d  = unpackHalf2x16(uint(weights[h_base + 104u])).x;
+            float s0 = float(load_i8(h_base, sc_base + is));
+            float s2 = float(load_i8(h_base, sc_base + is + 2u));
+            float s4 = float(load_i8(h_base, sc_base + is + 4u));
+            float s6 = float(load_i8(h_base, sc_base + is + 6u));
+
+            uint x_off = x_row_base + b * 256u + half_idx * 128u + l;
+            acc += d * (s0 * float(q1) * x[x_off]
+                      + s2 * float(q2) * x[x_off + 32u]
+                      + s4 * float(q3) * x[x_off + 64u]
+                      + s6 * float(q4) * x[x_off + 96u]);
+        }
+        float total = wg_sum(acc);
+        if (tid == 0u) {
+            y[m_start * pc.N + row] = total;
+        }
+        return;
+    }
+
+    float acc[8];
+    for (uint tm = 0u; tm < 8u; ++tm) {
+        acc[tm] = 0.0;
+    }
+
+    for (uint b = 0u; b < num_blocks; ++b) {
+        uint h_base = (row_block_base + b) * 105u;
+
+        uint ql_lo = load_u8(h_base, ql_base + l);
+        uint ql_hi = load_u8(h_base, ql_base + l + 32u);
+        uint qh_b  = load_u8(h_base, qh_base + l);
+
+        int q1 = int((ql_lo & 0x0Fu) | ((qh_b & 0x03u) << 4u)) - 32;
+        int q2 = int((ql_hi & 0x0Fu) | (((qh_b >> 2u) & 0x03u) << 4u)) - 32;
+        int q3 = int((ql_lo >> 4u)   | (((qh_b >> 4u) & 0x03u) << 4u)) - 32;
+        int q4 = int((ql_hi >> 4u)   | (((qh_b >> 6u) & 0x03u) << 4u)) - 32;
+
+        float d  = unpackHalf2x16(uint(weights[h_base + 104u])).x;
+        float w1 = d * float(load_i8(h_base, sc_base + is))      * float(q1);
+        float w2 = d * float(load_i8(h_base, sc_base + is + 2u)) * float(q2);
+        float w3 = d * float(load_i8(h_base, sc_base + is + 4u)) * float(q3);
+        float w4 = d * float(load_i8(h_base, sc_base + is + 6u)) * float(q4);
+
+        uint k_off = b * 256u + half_idx * 128u + l;
+        for (uint tm = 0u; tm < tile_m; ++tm) {
+            uint x_off = (m_start + tm) * pc.K + k_off;
+            acc[tm] += w1 * x[x_off]
+                     + w2 * x[x_off + 32u]
+                     + w3 * x[x_off + 64u]
+                     + w4 * x[x_off + 96u];
+        }
+    }
+
+    for (uint tm = 0u; tm < tile_m; ++tm) {
+        float total = wg_sum(acc[tm]);
+        if (tid == 0u) {
+            y[(m_start + tm) * pc.N + row] = total;
+        }
+    }
+}
