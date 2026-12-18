@@ -48,7 +48,9 @@ fn print_usage() {
            --raw <TEXT>           Run a single <raw> Revision prompt on GPU\n\
            --chat <USER_TEXT>     Run a direct thinking-disabled Qwen3 chat prompt\n\
            --vocab <CSV>          Comma-separated Personal Vocabulary override\n\
-           --bench-8-cases        Run the reference 8-case Chinese-English dictation suite\n\
+           --bench-8-cases        Run the reference 8-case suite (speculative vs standard parity & speedup)\n\
+           --no-spec              Disable speculative copy-decoding for --raw / --bench-8-cases\n\
+           --max-draft <N>        Max draft tokens per speculative verify batch (default: 15)\n\
            --max-tokens <N>       Max generated tokens (default: 128)\n\
            --ctx <N>              KV cache context length (default: 2048)"
     );
@@ -106,6 +108,18 @@ fn main() {
             "--bench-8-cases" => {
                 bench_8 = true;
             }
+            "--no-spec" => {
+                config.speculative_decoding = false;
+            }
+            "--max-draft" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --max-draft");
+                    process::exit(2);
+                }
+                config.speculative_config.max_draft_tokens =
+                    args[i].parse().expect("valid integer for --max-draft");
+            }
             "--max-tokens" => {
                 i += 1;
                 if i >= args.len() {
@@ -138,6 +152,7 @@ fn main() {
     if raw_text.is_none() && chat_text.is_none() && !bench_8 {
         bench_8 = true;
     }
+    config.initial_vocab = Some(vocab.clone());
 
     let mut engine = match Qwen3Engine::load(&model_path, config.clone()) {
         Ok(e) => e,
@@ -150,7 +165,7 @@ fn main() {
     let dev = engine.device_info();
     let hp = engine.hyperparams();
     println!(
-        "GPU: {} (vendor=0x{:04x}, device=0x{:04x}, Vulkan {}.{}.{}, subgroup={}, queue_family={} dedicated={})",
+        "GPU: {} (vendor=0x{:04x}, device=0x{:04x}, Vulkan {}.{}.{}, subgroup={}, wave32_ctrl={}, wmma_16x16x16={}, queue_family={} dedicated={})",
         dev.name,
         dev.vendor_id,
         dev.device_id,
@@ -158,11 +173,13 @@ fn main() {
         dev.api_version.1,
         dev.api_version.2,
         dev.subgroup_size,
+        dev.supports_wave32_control,
+        dev.cooperative_matrix_wmma,
         dev.queue_family_index,
         dev.dedicated_compute_queue,
     );
     println!(
-        "Model: {} ({} layers, d={}, ffn={}, H={}/{}, hd={}, tied_lm_head={}) | VRAM={:.1} MiB | Load={:.1} ms",
+        "Model: {} ({} layers, d={}, ffn={}, H={}/{}, hd={}, tied_lm_head={}) | VRAM={:.1} MiB | Load={:.1} ms | PinnedPrefix={} tok ({:.1} ms) | WMMA={}",
         model_path,
         hp.block_count,
         hp.embedding_length,
@@ -173,6 +190,9 @@ fn main() {
         hp.tied_lm_head,
         engine.estimated_vram_bytes() as f64 / (1024.0 * 1024.0),
         engine.load_ms(),
+        engine.pinned_prefix_tokens(),
+        engine.startup_warm_ms(),
+        engine.is_wmma_active(),
     );
 
     if let Some(chat) = chat_text {
@@ -181,13 +201,14 @@ fn main() {
             Ok((text, _, t)) => {
                 println!("Output: {}", text.trim());
                 println!(
-                    "Metrics: prompt={} tok, gen={} tok | prefill={:.1} ms | decode={:.1} ms ({:.1} tok/s) | total={:.1} ms",
+                    "Metrics: prompt={} tok, gen={} tok | prefill={:.1} ms | decode={:.1} ms ({:.1} tok/s) | total={:.1} ms | wmma={}",
                     t.prompt_tokens,
                     t.generated_tokens,
                     t.prefill_ms,
                     t.decode_ms,
                     t.decode_tok_per_sec,
                     t.total_ms,
+                    t.wmma_active,
                 );
             }
             Err(e) => {
@@ -200,16 +221,24 @@ fn main() {
     if let Some(raw) = raw_text {
         match engine.revise(&raw, &vocab) {
             Ok(out) => {
+                let t = &out.timings;
                 println!("Raw:    {raw}");
                 println!("Output: {}", out.text);
                 println!(
-                    "Metrics: prompt={} tok, gen={} tok | prefill={:.1} ms | decode={:.1} ms ({:.1} tok/s) | total={:.1} ms",
-                    out.timings.prompt_tokens,
-                    out.timings.generated_tokens,
-                    out.timings.prefill_ms,
-                    out.timings.decode_ms,
-                    out.timings.decode_tok_per_sec,
-                    out.timings.total_ms,
+                    "Metrics: prompt={} tok (pinned={} + dyn={}), gen={} tok | sys_prefill={:.1} ms | dyn_prefill={:.1} ms | decode={:.1} ms ({:.1} tok/s) | total={:.1} ms | wmma={} | spec_acc={}/{} ({:.1}%)",
+                    t.prompt_tokens,
+                    t.pinned_prefix_tokens,
+                    t.dynamic_prompt_tokens,
+                    t.generated_tokens,
+                    t.system_prefill_ms,
+                    t.prefill_ms,
+                    t.decode_ms,
+                    t.decode_tok_per_sec,
+                    t.total_ms,
+                    t.wmma_active,
+                    t.speculative.accepted_tokens,
+                    t.speculative.drafted_tokens,
+                    t.speculative.acceptance_rate * 100.0,
                 );
             }
             Err(e) => {
@@ -220,42 +249,134 @@ fn main() {
     }
 
     if bench_8 {
-        println!("\n=== 8-Case Chinese-English Dictation Suite ===");
-        let mut sum_prefill = 0.0;
-        let mut sum_decode_tps = 0.0;
-        let mut sum_total = 0.0;
+        println!("\n=== 8-Case Chinese-English Dictation Suite (Pinned KV + WMMA + Speculative vs Standard) ===");
+        let mut sum_prefill_spec = 0.0;
+        let mut sum_decode_spec = 0.0;
+        let mut sum_wall_spec = 0.0;
+        let mut sum_wall_std = 0.0;
+        let mut sum_decode_std = 0.0;
+        let mut sum_tps_spec = 0.0;
+        let mut sum_tps_std = 0.0;
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
+        let mut all_bit_identical = true;
+
         for (name, raw) in BENCH_8_CASES {
-            match engine.revise(raw, &vocab) {
-                Ok(out) => {
-                    let t = &out.timings;
-                    sum_prefill += t.prefill_ms;
-                    sum_decode_tps += t.decode_tok_per_sec;
-                    sum_total += t.total_ms;
-                    println!(
-                        "[{name}] prefill={:.1} ms ({} tok) | decode={:.1} tok/s ({} tok, {:.1} ms) | wall={:.1} ms",
-                        t.prefill_ms,
-                        t.prompt_tokens,
-                        t.decode_tok_per_sec,
-                        t.generated_tokens,
-                        t.decode_ms,
-                        t.total_ms,
-                    );
-                    println!("  -> {}", out.text);
+            let spec_out = if config.speculative_decoding {
+                match engine.revise(raw, &vocab) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        eprintln!("[{name}] SPECULATIVE ERROR: {e}");
+                        process::exit(1);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("[{name}] ERROR: {e}");
-                    process::exit(1);
+            } else {
+                match engine.revise_standard(raw, &vocab) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        eprintln!("[{name}] STANDARD ERROR: {e}");
+                        process::exit(1);
+                    }
                 }
+            };
+            let std_out = if config.speculative_decoding {
+                match engine.revise_standard(raw, &vocab) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        eprintln!("[{name}] STANDARD ERROR: {e}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                spec_out.clone()
+            };
+
+            let identical = spec_out.token_ids == std_out.token_ids;
+            if !identical {
+                all_bit_identical = false;
+            }
+
+            let ts = &spec_out.timings;
+            let tb = &std_out.timings;
+            sum_prefill_spec += ts.prefill_ms;
+            sum_decode_spec += ts.decode_ms;
+            sum_wall_spec += ts.total_ms;
+            sum_wall_std += tb.total_ms;
+            sum_decode_std += tb.decode_ms;
+            sum_tps_spec += ts.decode_tok_per_sec;
+            sum_tps_std += tb.decode_tok_per_sec;
+            total_drafted += ts.speculative.drafted_tokens;
+            total_accepted += ts.speculative.accepted_tokens;
+
+            let decode_speedup = if ts.decode_ms > 0.0 {
+                tb.decode_ms / ts.decode_ms
+            } else {
+                1.0
+            };
+            let wall_speedup = if ts.total_ms > 0.0 {
+                tb.total_ms / ts.total_ms
+            } else {
+                1.0
+            };
+
+            println!(
+                "[{name}] sys={:.1}ms dyn_prefill={:.1}ms ({} tok) | spec={:.1}ms ({:.1} tok/s, acc={}/{} {:.0}%) vs std={:.1}ms ({:.1} tok/s) | wall={:.1}ms vs {:.1}ms ({:.2}x dec, {:.2}x wall) | exact={}",
+                ts.system_prefill_ms,
+                ts.prefill_ms,
+                ts.dynamic_prompt_tokens,
+                ts.decode_ms,
+                ts.decode_tok_per_sec,
+                ts.speculative.accepted_tokens,
+                ts.speculative.drafted_tokens,
+                ts.speculative.acceptance_rate * 100.0,
+                tb.decode_ms,
+                tb.decode_tok_per_sec,
+                ts.total_ms,
+                tb.total_ms,
+                decode_speedup,
+                wall_speedup,
+                identical,
+            );
+            println!("  -> {}", spec_out.text);
+            if !identical {
+                println!("  !! STD TEXT: {}", std_out.text);
+                println!("  !! SPEC IDS: {:?}", spec_out.token_ids);
+                println!("  !! STD  IDS: {:?}", std_out.token_ids);
             }
         }
+
         let n = BENCH_8_CASES.len() as f64;
+        let mean_wall_spec = sum_wall_spec / n;
+        let mean_wall_std = sum_wall_std / n;
+        let agg_acc_pct = if total_drafted > 0 {
+            (total_accepted as f64 / total_drafted as f64) * 100.0
+        } else {
+            0.0
+        };
         println!(
-            "\nMean across {} cases: prefill={:.1} ms | decode={:.1} tok/s | wall={:.1} ms",
+            "\nMean across {} cases:\n  \
+             Warm Speculative: dyn_prefill={:.1} ms | decode={:.1} ms ({:.1} tok/s) | wall={:.1} ms (target <= 381.0 ms)\n  \
+             Warm Standard:    decode={:.1} ms ({:.1} tok/s) | wall={:.1} ms\n  \
+             Speculative gain: {:.2}x wall ({:.2}x decode) | accepted={}/{} ({:.1}%) | bit_identical_all_8={}",
             BENCH_8_CASES.len(),
-            sum_prefill / n,
-            sum_decode_tps / n,
-            sum_total / n,
+            sum_prefill_spec / n,
+            sum_decode_spec / n,
+            sum_tps_spec / n,
+            mean_wall_spec,
+            sum_decode_std / n,
+            sum_tps_std / n,
+            mean_wall_std,
+            mean_wall_std / mean_wall_spec.max(1e-6),
+            sum_decode_std / sum_decode_spec.max(1e-6),
+            total_accepted,
+            total_drafted,
+            agg_acc_pct,
+            all_bit_identical,
         );
+        if !all_bit_identical {
+            eprintln!("ERROR: speculative token sequences diverged from standard GPU decode!");
+            process::exit(1);
+        }
     }
 
     if let Err(e) = engine.unload() {

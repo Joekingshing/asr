@@ -5,12 +5,18 @@ use ash::vk;
 
 use crate::gguf::{GgmlType, GgufFile, Qwen3HyperParams};
 use crate::kv_cache::KvCache;
+use crate::speculative::{
+    run_speculative_greedy, SpeculativeConfig, SpeculativeStats, SpeculativeTarget,
+};
+use crate::tokenizer::PersonalVocabulary;
 use crate::vk::memory::MemoryUsage;
 use crate::vk::shaders;
 use crate::vk::{ComputePipeline, GpuBuffer, VulkanContext};
 use crate::{Result, VulkanEngineError};
 
 const MAX_PREFILL_BATCH: usize = 64;
+/// Maximum verification batch size (1 pending token + up to 15 drafted tokens = 16 -> 1 WMMA M-tile).
+pub const MAX_VERIFY_BATCH: usize = 16;
 const MATMUL_ROW_STRIDE: u32 = 32768;
 const MATMUL_TILE_M: u32 = 8;
 
@@ -77,8 +83,37 @@ struct MatvecPush {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct WmmaPush {
+    k: u32,
+    n: u32,
+    m: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FastMatvecPush {
+    k: u32,
+    n: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArgmaxBatchPush {
+    vocab_size: u32,
+    n_rows: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct CountPush {
     count: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    None,
+    LastToken,
+    AllTokens,
 }
 
 struct WeightMatrix {
@@ -116,6 +151,13 @@ struct Pipelines {
     silu_mul: ComputePipeline,
     residual_add: ComputePipeline,
     argmax: ComputePipeline,
+    argmax_batch: ComputePipeline,
+    // RDNA 3 Wave32 WMMA (`VK_KHR_cooperative_matrix`) + Wave32 decode fast paths
+    wmma_q4k: Option<ComputePipeline>,
+    wmma_q6k: Option<ComputePipeline>,
+    wmma_f32: Option<ComputePipeline>,
+    fast_matvec_q4k: Option<ComputePipeline>,
+    fast_matvec_q6k: Option<ComputePipeline>,
 }
 
 struct ScratchBuffers {
@@ -129,6 +171,8 @@ struct ScratchBuffers {
     gate: GpuBuffer,
     up: GpuBuffer,
     ffn_act: GpuBuffer,
+    /// Sized for `[MAX_VERIFY_BATCH, vocab_size]` floats so batched speculative verification runs
+    /// LM head + batched argmax in one command buffer submission.
     logits: GpuBuffer,
     token_ids_dev: GpuBuffer,
     token_ids_host: GpuBuffer,
@@ -139,11 +183,16 @@ struct ScratchBuffers {
 #[derive(Debug, Clone)]
 pub struct ForwardTimings {
     pub prompt_tokens: usize,
+    pub pinned_prefix_tokens: usize,
+    pub dynamic_prompt_tokens: usize,
     pub generated_tokens: usize,
+    pub system_prefill_ms: f64,
     pub prefill_ms: f64,
     pub decode_ms: f64,
     pub total_ms: f64,
     pub decode_tok_per_sec: f64,
+    pub wmma_active: bool,
+    pub speculative: SpeculativeStats,
 }
 
 /// GPU-resident Qwen3 GQA Transformer weights, KV cache, pipelines, and scratch activations.
@@ -172,6 +221,45 @@ impl Qwen3GpuModel {
                 hp.head_dim
             )));
         }
+
+        let (wmma_q4k, wmma_q6k, wmma_f32) = if ctx.device_info.cooperative_matrix_wmma {
+            (
+                Some(ctx.create_compute_pipeline_wave32(
+                    shaders::WMMA_Q4K_SPV,
+                    3,
+                    std::mem::size_of::<WmmaPush>() as u32,
+                )?),
+                Some(ctx.create_compute_pipeline_wave32(
+                    shaders::WMMA_Q6K_SPV,
+                    3,
+                    std::mem::size_of::<WmmaPush>() as u32,
+                )?),
+                Some(ctx.create_compute_pipeline_wave32(
+                    shaders::WMMA_F32_SPV,
+                    3,
+                    std::mem::size_of::<WmmaPush>() as u32,
+                )?),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let (fast_matvec_q4k, fast_matvec_q6k) = if ctx.device_info.supports_wave32_control {
+            (
+                Some(ctx.create_compute_pipeline_wave32(
+                    shaders::WMMA_MATVEC_Q4K_SPV,
+                    3,
+                    std::mem::size_of::<FastMatvecPush>() as u32,
+                )?),
+                Some(ctx.create_compute_pipeline_wave32(
+                    shaders::WMMA_MATVEC_Q6K_SPV,
+                    3,
+                    std::mem::size_of::<FastMatvecPush>() as u32,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
 
         let pipelines = Pipelines {
             embed_q6k: ctx.create_compute_pipeline(
@@ -239,6 +327,16 @@ impl Qwen3GpuModel {
                 2,
                 std::mem::size_of::<CountPush>() as u32,
             )?,
+            argmax_batch: ctx.create_compute_pipeline(
+                shaders::WMMA_ARGMAX_BATCH_SPV,
+                2,
+                std::mem::size_of::<ArgmaxBatchPush>() as u32,
+            )?,
+            wmma_q4k,
+            wmma_q6k,
+            wmma_f32,
+            fast_matvec_q4k,
+            fast_matvec_q6k,
         };
 
         let mut staging = ctx.create_staging_upload_buffer()?;
@@ -329,7 +427,7 @@ impl Qwen3GpuModel {
                 MemoryUsage::DeviceLocal,
             )?,
             logits: ctx.allocate_buffer(
-                (hp.vocab_size * 4) as u64,
+                (MAX_VERIFY_BATCH * hp.vocab_size * 4) as u64,
                 MemoryUsage::DeviceLocal,
             )?,
             token_ids_dev: ctx.allocate_buffer(
@@ -340,8 +438,14 @@ impl Qwen3GpuModel {
                 (MAX_PREFILL_BATCH * 4) as u64,
                 MemoryUsage::HostUpload,
             )?,
-            argmax_dev: ctx.allocate_buffer(16, MemoryUsage::DeviceLocal)?,
-            argmax_host: ctx.allocate_buffer(16, MemoryUsage::HostReadback)?,
+            argmax_dev: ctx.allocate_buffer(
+                (MAX_VERIFY_BATCH * 4).max(16) as u64,
+                MemoryUsage::DeviceLocal,
+            )?,
+            argmax_host: ctx.allocate_buffer(
+                (MAX_VERIFY_BATCH * 4).max(16) as u64,
+                MemoryUsage::HostReadback,
+            )?,
         };
 
         Ok(Self {
@@ -369,12 +473,161 @@ impl Qwen3GpuModel {
         &mut self.kv_cache
     }
 
+    pub fn is_wmma_active(&self) -> bool {
+        self.pipelines.wmma_q4k.is_some()
+            && self.pipelines.wmma_q6k.is_some()
+            && self.pipelines.wmma_f32.is_some()
+    }
+
     pub fn allocated_vram_bytes(&self) -> u64 {
         self.ctx.allocated_device_local_bytes()
     }
 
-    /// Runs full prefill + greedy autoregressive decoding on GPU, stopping on `is_stop(token)`
-    /// or once `max_new_tokens` have been generated.
+    /// Prefills the fixed system prompt + Personal Vocabulary prefix into positions
+    /// `0..prefix_tokens.len()` and pins it in VRAM for 0 ms reuse across Revision calls.
+    pub fn prefill_and_pin_prefix(
+        &mut self,
+        vocab: PersonalVocabulary,
+        prefix_tokens: Vec<u32>,
+    ) -> Result<f64> {
+        if prefix_tokens.is_empty() {
+            return Err(VulkanEngineError::Model(
+                "prefix_tokens cannot be empty".into(),
+            ));
+        }
+        if prefix_tokens.len() >= self.kv_cache.max_seq_len() {
+            return Err(VulkanEngineError::Model(format!(
+                "pinned prefix ({}) exceeds KV cache capacity ({})",
+                prefix_tokens.len(),
+                self.kv_cache.max_seq_len()
+            )));
+        }
+
+        let start = Instant::now();
+        self.kv_cache.clear();
+        let mut offset = 0usize;
+        while offset < prefix_tokens.len() {
+            let chunk_end = (offset + MAX_PREFILL_BATCH).min(prefix_tokens.len());
+            let _ = self.forward_batch_inner(&prefix_tokens[offset..chunk_end], OutputMode::None)?;
+            offset = chunk_end;
+        }
+        self.kv_cache.pin_current_prefix(vocab, prefix_tokens)?;
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Runs Revision generation starting from the already-pinned KV prefix (0 ms system prefill).
+    ///
+    /// Rolls back the KV cache in O(1) to `pinned_prefix_len`, runs batched WMMA prefill ONLY on
+    /// `dynamic_tokens`, and decodes via either prompt-lookup speculative copy-decoding
+    /// (`speculative = Some(...)`) or standard single-token autoregressive decoding (`None`).
+    pub fn generate_from_pinned_prefix(
+        &mut self,
+        dynamic_tokens: &[u32],
+        source_tokens: &[u32],
+        max_new_tokens: usize,
+        speculative: Option<SpeculativeConfig>,
+        is_stop: impl Fn(u32) -> bool,
+    ) -> Result<(Vec<u32>, ForwardTimings)> {
+        if dynamic_tokens.is_empty() {
+            return Err(VulkanEngineError::Model(
+                "dynamic_tokens cannot be empty".into(),
+            ));
+        }
+
+        let total_start = Instant::now();
+        let pinned_len = self.kv_cache.rollback_to_pinned()?;
+        let total_prompt = pinned_len + dynamic_tokens.len();
+        if total_prompt + max_new_tokens > self.kv_cache.max_seq_len() {
+            return Err(VulkanEngineError::Model(format!(
+                "prompt ({total_prompt}) + max_new_tokens ({max_new_tokens}) exceeds KV cache capacity ({})",
+                self.kv_cache.max_seq_len()
+            )));
+        }
+
+        // Prefill ONLY the dynamic suffix tokens via WMMA
+        let prefill_start = Instant::now();
+        let mut first_token = 0u32;
+        let mut offset = 0usize;
+        while offset < dynamic_tokens.len() {
+            let chunk_end = (offset + MAX_PREFILL_BATCH).min(dynamic_tokens.len());
+            let is_last = chunk_end == dynamic_tokens.len();
+            let mode = if is_last {
+                OutputMode::LastToken
+            } else {
+                OutputMode::None
+            };
+            let preds = self.forward_batch_inner(&dynamic_tokens[offset..chunk_end], mode)?;
+            if is_last {
+                first_token = preds[0];
+            }
+            offset = chunk_end;
+        }
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+
+        let decode_start = Instant::now();
+        let (generated, spec_stats) = if let Some(mut spec_cfg) = speculative {
+            spec_cfg.max_draft_tokens = spec_cfg
+                .max_draft_tokens
+                .min(MAX_VERIFY_BATCH.saturating_sub(1));
+            run_speculative_greedy(
+                self,
+                source_tokens,
+                first_token,
+                max_new_tokens,
+                spec_cfg,
+                is_stop,
+            )?
+        } else {
+            let mut gen = Vec::with_capacity(max_new_tokens);
+            let mut next_token = first_token;
+            if max_new_tokens > 0 && !is_stop(next_token) {
+                gen.push(next_token);
+                while gen.len() < max_new_tokens {
+                    let tok = self
+                        .forward_batch(&[next_token], true)?
+                        .expect("decode step always computes argmax");
+                    next_token = tok;
+                    if is_stop(next_token) {
+                        break;
+                    }
+                    gen.push(next_token);
+                }
+            }
+            (gen, SpeculativeStats::default())
+        };
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
+        let generated_tokens = generated.len();
+        let decode_steps = generated_tokens.saturating_sub(1);
+        let decode_tok_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
+            (decode_steps as f64) / (decode_ms / 1000.0)
+        } else if generated_tokens > 0 && decode_ms > 0.0 {
+            (generated_tokens as f64) / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok((
+            generated,
+            ForwardTimings {
+                prompt_tokens: total_prompt,
+                pinned_prefix_tokens: pinned_len,
+                dynamic_prompt_tokens: dynamic_tokens.len(),
+                generated_tokens,
+                system_prefill_ms: 0.0,
+                prefill_ms,
+                decode_ms,
+                total_ms,
+                decode_tok_per_sec,
+                wmma_active: self.is_wmma_active(),
+                speculative: spec_stats,
+            },
+        ))
+    }
+
+    /// Runs full prefill + greedy autoregressive decoding on GPU from position 0, stopping on
+    /// `is_stop(token)` or once `max_new_tokens` have been generated.
     pub fn generate_greedy(
         &mut self,
         prompt_tokens: &[u32],
@@ -398,7 +651,6 @@ impl Qwen3GpuModel {
         let total_start = Instant::now();
         self.kv_cache.clear();
 
-        // Prefill in batches up to MAX_PREFILL_BATCH; compute logits/argmax only on the very last chunk!
         let prefill_start = Instant::now();
         let mut next_token = 0u32;
         let total_prompt = prompt_tokens.len();
@@ -432,8 +684,6 @@ impl Qwen3GpuModel {
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
-        // Decode tokens/sec counts the tokens produced during the autoregressive decode loop
-        // (generated.len() total generated, where the 1st token came from prefill and the rest from decode steps).
         let generated_tokens = generated.len();
         let decode_steps = generated_tokens.saturating_sub(1);
         let decode_tok_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
@@ -448,11 +698,16 @@ impl Qwen3GpuModel {
             generated,
             ForwardTimings {
                 prompt_tokens: total_prompt,
+                pinned_prefix_tokens: 0,
+                dynamic_prompt_tokens: total_prompt,
                 generated_tokens,
+                system_prefill_ms: 0.0,
                 prefill_ms,
                 decode_ms,
                 total_ms,
                 decode_tok_per_sec,
+                wmma_active: self.is_wmma_active(),
+                speculative: SpeculativeStats::default(),
             },
         ))
     }
@@ -465,10 +720,37 @@ impl Qwen3GpuModel {
         tokens: &[u32],
         compute_next_token: bool,
     ) -> Result<Option<u32>> {
+        let mode = if compute_next_token {
+            OutputMode::LastToken
+        } else {
+            OutputMode::None
+        };
+        let preds = self.forward_batch_inner(tokens, mode)?;
+        Ok(preds.first().copied())
+    }
+
+    /// Runs a batched causal forward pass (`1..=MAX_VERIFY_BATCH`) and returns the greedy argmax
+    /// token predicted at EVERY position `0..tokens.len()` in ONE Vulkan command-buffer submission.
+    pub fn forward_batch_all_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_BATCH {
+            return Err(VulkanEngineError::Model(format!(
+                "invalid verify batch size {} (must be 1..={MAX_VERIFY_BATCH})",
+                tokens.len()
+            )));
+        }
+        self.forward_batch_inner(tokens, OutputMode::AllTokens)
+    }
+
+    fn forward_batch_inner(&mut self, tokens: &[u32], output_mode: OutputMode) -> Result<Vec<u32>> {
         let m = tokens.len();
         if m == 0 || m > MAX_PREFILL_BATCH {
             return Err(VulkanEngineError::Model(format!(
                 "invalid batch size {m} (must be 1..={MAX_PREFILL_BATCH})"
+            )));
+        }
+        if output_mode == OutputMode::AllTokens && m > MAX_VERIFY_BATCH {
+            return Err(VulkanEngineError::Model(format!(
+                "AllTokens batch size {m} exceeds MAX_VERIFY_BATCH ({MAX_VERIFY_BATCH})"
             )));
         }
         for &t in tokens {
@@ -482,12 +764,11 @@ impl Qwen3GpuModel {
 
         let start_pos = self.kv_cache.advance(m)?;
 
-        // Write input token IDs to persistently mapped staging buffer (Heap 1)
-        let mut raw_ids = Vec::with_capacity(m * 4);
-        for &t in tokens {
-            raw_ids.extend_from_slice(&t.to_le_bytes());
+        let mut raw_ids = [0u8; MAX_PREFILL_BATCH * 4];
+        for (idx, &t) in tokens.iter().enumerate() {
+            raw_ids[idx * 4..(idx + 1) * 4].copy_from_slice(&t.to_le_bytes());
         }
-        self.scratch.token_ids_host.write_bytes(0, &raw_ids)?;
+        self.scratch.token_ids_host.write_bytes(0, &raw_ids[..m * 4])?;
 
         let cmd = self.ctx.begin_commands()?;
 
@@ -542,7 +823,7 @@ impl Qwen3GpuModel {
             );
             self.ctx.cmd_compute_barrier(cmd);
 
-            // Q, K, V projections (independent, share x_norm)
+            // Q, K, V projections (independent, share x_norm -> WMMA when m >= 2, Wave32 matvec when m == 1)
             self.cmd_matmul(cmd, &self.scratch.x_norm, &layer.attn_q, &self.scratch.q, m_u32)?;
             self.cmd_matmul(cmd, &self.scratch.x_norm, &layer.attn_k, &self.scratch.k, m_u32)?;
             self.cmd_matmul(cmd, &self.scratch.x_norm, &layer.attn_v, &self.scratch.v, m_u32)?;
@@ -722,59 +1003,115 @@ impl Qwen3GpuModel {
             self.ctx.cmd_compute_barrier(cmd);
         }
 
-        // 4. Final RMSNorm + Tied/Untied LM Head + Argmax (ONLY on the last token!)
-        if compute_next_token {
-            self.ctx.cmd_dispatch(
-                cmd,
-                &self.pipelines.rms_norm,
-                &[&self.scratch.x, &self.output_norm, &self.scratch.x_norm],
-                as_bytes(&RmsNormPush {
-                    dim: n_embd,
-                    n_rows: 1,
-                    src_row_offset: m_u32 - 1,
-                    eps,
-                }),
-                (1, 1, 1),
-            );
-            self.ctx.cmd_compute_barrier(cmd);
-
-            let lm_head = self.output_weight.as_ref().unwrap_or(&self.token_embd);
-            self.cmd_matmul(cmd, &self.scratch.x_norm, lm_head, &self.scratch.logits, 1)?;
-            self.ctx.cmd_compute_barrier(cmd);
-
-            self.ctx.cmd_dispatch(
-                cmd,
-                &self.pipelines.argmax,
-                &[&self.scratch.logits, &self.scratch.argmax_dev],
-                as_bytes(&CountPush {
-                    count: self.hp.vocab_size as u32,
-                }),
-                (1, 1, 1),
-            );
-            self.ctx.cmd_compute_to_transfer_barrier(cmd);
-
-            let copy_argmax = [vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size: 4,
-            }];
-            unsafe {
-                self.ctx.device.cmd_copy_buffer(
+        // 4. Final RMSNorm + Tied/Untied LM Head + Argmax
+        let out_count: usize = match output_mode {
+            OutputMode::None => 0,
+            OutputMode::LastToken => {
+                self.ctx.cmd_dispatch(
                     cmd,
-                    self.scratch.argmax_dev.buffer,
-                    self.scratch.argmax_host.buffer,
-                    &copy_argmax,
+                    &self.pipelines.rms_norm,
+                    &[&self.scratch.x, &self.output_norm, &self.scratch.x_norm],
+                    as_bytes(&RmsNormPush {
+                        dim: n_embd,
+                        n_rows: 1,
+                        src_row_offset: m_u32 - 1,
+                        eps,
+                    }),
+                    (1, 1, 1),
                 );
+                self.ctx.cmd_compute_barrier(cmd);
+
+                let lm_head = self.output_weight.as_ref().unwrap_or(&self.token_embd);
+                self.cmd_matmul(cmd, &self.scratch.x_norm, lm_head, &self.scratch.logits, 1)?;
+                self.ctx.cmd_compute_barrier(cmd);
+
+                self.ctx.cmd_dispatch(
+                    cmd,
+                    &self.pipelines.argmax,
+                    &[&self.scratch.logits, &self.scratch.argmax_dev],
+                    as_bytes(&CountPush {
+                        count: self.hp.vocab_size as u32,
+                    }),
+                    (1, 1, 1),
+                );
+                self.ctx.cmd_compute_to_transfer_barrier(cmd);
+
+                let copy_argmax = [vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: 4,
+                }];
+                unsafe {
+                    self.ctx.device.cmd_copy_buffer(
+                        cmd,
+                        self.scratch.argmax_dev.buffer,
+                        self.scratch.argmax_host.buffer,
+                        &copy_argmax,
+                    );
+                }
+                1
             }
-        }
+            OutputMode::AllTokens => {
+                self.ctx.cmd_dispatch(
+                    cmd,
+                    &self.pipelines.rms_norm,
+                    &[&self.scratch.x, &self.output_norm, &self.scratch.x_norm],
+                    as_bytes(&RmsNormPush {
+                        dim: n_embd,
+                        n_rows: m_u32,
+                        src_row_offset: 0,
+                        eps,
+                    }),
+                    (m_u32, 1, 1),
+                );
+                self.ctx.cmd_compute_barrier(cmd);
+
+                let lm_head = self.output_weight.as_ref().unwrap_or(&self.token_embd);
+                self.cmd_matmul(
+                    cmd,
+                    &self.scratch.x_norm,
+                    lm_head,
+                    &self.scratch.logits,
+                    m_u32,
+                )?;
+                self.ctx.cmd_compute_barrier(cmd);
+
+                self.ctx.cmd_dispatch(
+                    cmd,
+                    &self.pipelines.argmax_batch,
+                    &[&self.scratch.logits, &self.scratch.argmax_dev],
+                    as_bytes(&ArgmaxBatchPush {
+                        vocab_size: self.hp.vocab_size as u32,
+                        n_rows: m_u32,
+                    }),
+                    (m_u32, 1, 1),
+                );
+                self.ctx.cmd_compute_to_transfer_barrier(cmd);
+
+                let copy_argmax = [vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (m * 4) as u64,
+                }];
+                unsafe {
+                    self.ctx.device.cmd_copy_buffer(
+                        cmd,
+                        self.scratch.argmax_dev.buffer,
+                        self.scratch.argmax_host.buffer,
+                        &copy_argmax,
+                    );
+                }
+                m
+            }
+        };
 
         self.ctx.submit_and_wait(cmd)?;
 
-        if compute_next_token {
-            Ok(Some(self.scratch.argmax_host.read_u32_at(0)?))
-        } else {
-            Ok(None)
+        let mut preds = Vec::with_capacity(out_count);
+        for i in 0..out_count {
+            preds.push(self.scratch.argmax_host.read_u32_at(i)?);
         }
+        Ok(preds)
     }
 
     fn cmd_embed(&self, cmd: vk::CommandBuffer, n_tokens: u32) -> Result<()> {
@@ -837,6 +1174,48 @@ impl Qwen3GpuModel {
         y: &GpuBuffer,
         m: u32,
     ) -> Result<()> {
+        // 1. Batched prefill & speculative verification (m >= 2): RDNA 3 Wave32 WMMA 16x16x16
+        if m >= 2 {
+            let wmma_pipe = match w.ggml_type {
+                GgmlType::Q4K if w.in_dim.is_multiple_of(256) => self.pipelines.wmma_q4k.as_ref(),
+                GgmlType::Q6K if w.in_dim.is_multiple_of(256) => self.pipelines.wmma_q6k.as_ref(),
+                GgmlType::F32 if w.in_dim.is_multiple_of(4) => self.pipelines.wmma_f32.as_ref(),
+                _ => None,
+            };
+            if let Some(pipeline) = wmma_pipe {
+                let gx = div_ceil(w.out_dim, 32);
+                let gy = div_ceil(m, 32);
+                let push = WmmaPush {
+                    k: w.in_dim,
+                    n: w.out_dim,
+                    m,
+                };
+                self.ctx
+                    .cmd_dispatch(cmd, pipeline, &[x, &w.buffer, y], as_bytes(&push), (gx, gy, 1));
+                return Ok(());
+            }
+        }
+
+        // 2. Single-token decode fast path (m == 1): Wave32 4-row-per-WG coalesced matvec
+        if m == 1 && w.in_dim.is_multiple_of(256) {
+            let fast_pipe = match w.ggml_type {
+                GgmlType::Q4K => self.pipelines.fast_matvec_q4k.as_ref(),
+                GgmlType::Q6K => self.pipelines.fast_matvec_q6k.as_ref(),
+                _ => None,
+            };
+            if let Some(pipeline) = fast_pipe {
+                let gx = div_ceil(w.out_dim, 4);
+                let push = FastMatvecPush {
+                    k: w.in_dim,
+                    n: w.out_dim,
+                };
+                self.ctx
+                    .cmd_dispatch(cmd, pipeline, &[x, &w.buffer, y], as_bytes(&push), (gx, 1, 1));
+                return Ok(());
+            }
+        }
+
+        // 3. Generic fallback (non-WMMA / non-Wave32 GPUs or F32 single-token)
         let pipeline = match w.ggml_type {
             GgmlType::Q4K => &self.pipelines.matvec_q4k,
             GgmlType::Q6K => &self.pipelines.matvec_q6k,
@@ -860,6 +1239,22 @@ impl Qwen3GpuModel {
         self.ctx
             .cmd_dispatch(cmd, pipeline, &[x, &w.buffer, y], as_bytes(&push), (gx, gy, gz));
         Ok(())
+    }
+}
+
+impl SpeculativeTarget for Qwen3GpuModel {
+    type Error = VulkanEngineError;
+
+    fn kv_seq_len(&self) -> usize {
+        self.kv_cache.seq_len()
+    }
+
+    fn verify_batch(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.forward_batch_all_argmax(tokens)
+    }
+
+    fn rollback_kv(&mut self, new_len: usize) -> Result<()> {
+        self.kv_cache.truncate(new_len)
     }
 }
 
