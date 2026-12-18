@@ -131,6 +131,134 @@ fn tray_tooltip_reflects_dictation_session_capsule_state() {
     assert!(tray_tooltip_for_capsule(&CapsuleState::Revising).contains("Revising"));
 }
 
+#[test]
+fn audio_converter_downmixes_and_resamples_48k_stereo_and_44k1_i16_to_16k_mono_accurately() {
+    use flowasr_win32::audio::{AudioInputFormat, Pcm16kConverter, SampleEncoding};
+    use std::f32::consts::PI;
+
+    // 1. 16 kHz mono f32 passthrough is exact.
+    let mut pass = Pcm16kConverter::new(AudioInputFormat {
+        sample_rate_hz: 16_000,
+        channels: 1,
+        encoding: SampleEncoding::Float32,
+    })
+    .expect("16k converter");
+    let src_16k = [0.25f32, -0.5, 0.75, 0.0];
+    let bytes_16k: Vec<u8> = src_16k.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut out_16k = Vec::new();
+    pass.push_interleaved_bytes(&bytes_16k, &mut out_16k);
+    assert_eq!(out_16k, src_16k);
+
+    // 2. 48 kHz stereo f32 (400 Hz sine) fed in uneven chunks -> 16 kHz mono 400 Hz sine.
+    let mut conv48 = Pcm16kConverter::new(AudioInputFormat {
+        sample_rate_hz: 48_000,
+        channels: 2,
+        encoding: SampleEncoding::Float32,
+    })
+    .expect("48k stereo converter");
+    let total_48k_frames = 9600; // 200 ms
+    let mut stereo_bytes = Vec::with_capacity(total_48k_frames * 8);
+    for i in 0..total_48k_frames {
+        let s = (2.0 * PI * 400.0 * i as f32 / 48_000.0).sin();
+        stereo_bytes.extend_from_slice(&s.to_le_bytes());
+        stereo_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut resampled_48 = Vec::new();
+    // Feed irregular packet sizes (like WASAPI shared-mode packets) to test stateful boundary continuity.
+    let mut offset = 0usize;
+    for chunk_frames in [480usize, 317, 512, 1024, 9600] {
+        let byte_len = (chunk_frames * 8).min(stereo_bytes.len() - offset);
+        if byte_len == 0 {
+            break;
+        }
+        conv48.push_interleaved_bytes(&stereo_bytes[offset..offset + byte_len], &mut resampled_48);
+        offset += byte_len;
+    }
+    // Expected ~3200 samples (minus small filter lookahead tail).
+    assert!(
+        resampled_48.len() >= 3160 && resampled_48.len() <= 3210,
+        "unexpected 48k->16k length: {}",
+        resampled_48.len()
+    );
+    // Measure correlation against ideal 16 kHz 400 Hz sine in steady state (skip initial 40 samples).
+    let mut dot = 0.0f64;
+    let mut e_out = 0.0f64;
+    let mut e_ref = 0.0f64;
+    for (idx, &y) in resampled_48.iter().enumerate().skip(40).take(2800) {
+        let r = (2.0 * PI * 400.0 * idx as f32 / 16_000.0).sin();
+        dot += f64::from(y) * f64::from(r);
+        e_out += f64::from(y) * f64::from(y);
+        e_ref += f64::from(r) * f64::from(r);
+    }
+    let corr = dot / (e_out.sqrt() * e_ref.sqrt());
+    assert!(
+        corr > 0.99,
+        "48k->16k resampled sine correlation too low: {corr:.5}"
+    );
+
+    // 3. Anti-aliasing: 12 kHz tone in 48 kHz stream (above 8 kHz Nyquist) must be attenuated.
+    let mut conv_aa = Pcm16kConverter::new(AudioInputFormat {
+        sample_rate_hz: 48_000,
+        channels: 1,
+        encoding: SampleEncoding::Float32,
+    })
+    .expect("aa converter");
+    let mut hf_bytes = Vec::with_capacity(4800 * 4);
+    for i in 0..4800 {
+        let s = (2.0 * PI * 12_000.0 * i as f32 / 48_000.0).sin();
+        hf_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut hf_out = Vec::new();
+    conv_aa.push_interleaved_bytes(&hf_bytes, &mut hf_out);
+    let steady = &hf_out[40..hf_out.len() - 40];
+    let hf_rms = (steady.iter().map(|&v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+    assert!(
+        hf_rms < 0.05,
+        "12 kHz ultrasonic component should be anti-alias filtered, got RMS {hf_rms:.4}"
+    );
+
+    // 4. 44.1 kHz mono Int16 (500 Hz sine) -> 16 kHz mono f32.
+    let mut conv44 = Pcm16kConverter::new(AudioInputFormat {
+        sample_rate_hz: 44_100,
+        channels: 1,
+        encoding: SampleEncoding::Int16,
+    })
+    .expect("44.1k i16 converter");
+    let total_44k_frames = 8820; // 200 ms
+    let mut i16_bytes = Vec::with_capacity(total_44k_frames * 2);
+    for i in 0..total_44k_frames {
+        let s = ((2.0 * PI * 500.0 * i as f32 / 44_100.0).sin() * 32767.0) as i16;
+        i16_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut resampled_44 = Vec::new();
+    conv44.push_interleaved_bytes(&i16_bytes, &mut resampled_44);
+    assert!(
+        resampled_44.len() >= 3160 && resampled_44.len() <= 3210,
+        "unexpected 44.1k->16k length: {}",
+        resampled_44.len()
+    );
+    let mut dot44 = 0.0f64;
+    let mut e_out44 = 0.0f64;
+    let mut e_ref44 = 0.0f64;
+    for (idx, &y) in resampled_44.iter().enumerate().skip(40).take(2800) {
+        let r = (2.0 * PI * 500.0 * idx as f32 / 16_000.0).sin();
+        dot44 += f64::from(y) * f64::from(r);
+        e_out44 += f64::from(y) * f64::from(y);
+        e_ref44 += f64::from(r) * f64::from(r);
+    }
+    let corr44 = dot44 / (e_out44.sqrt() * e_ref44.sqrt());
+    assert!(
+        corr44 > 0.99,
+        "44.1k->16k i16 resampled sine correlation too low: {corr44:.5}"
+    );
+
+    // 5. Silent packet injection emits zeros.
+    let mut silent_out = Vec::new();
+    pass.push_silence_frames(160, &mut silent_out);
+    assert_eq!(silent_out.len(), 160);
+    assert!(silent_out.iter().all(|&v| v == 0.0));
+}
+
 #[cfg(windows)]
 #[test]
 fn win32_send_input_records_encode_utf16_surrogates_and_magic_tag() {
@@ -208,4 +336,36 @@ fn win32_desktop_host_creates_hidden_tray_and_keyboard_hook_and_shuts_down_clean
 
     // Dropping host unhooks WH_KEYBOARD_LL and joins the dedicated hook thread cleanly.
     drop(host);
+}
+
+#[cfg(windows)]
+#[test]
+fn win32_wasapi_default_capture_streams_or_errors_cleanly_without_hanging() {
+    use flowasr_core::traits::{AudioFrameEvent, HostError};
+    use flowasr_win32::audio::win32_wasapi::start_wasapi_capture;
+
+    match start_wasapi_capture() {
+        Ok(handle) => {
+            // Capture should deliver 16 kHz mono PCM frames promptly (or DeviceError if unplugged)
+            // and stop cleanly when dropped.
+            match handle.recv_timeout(Duration::from_secs(2)) {
+                Ok(AudioFrameEvent::Pcm16k(samples)) => {
+                    assert!(!samples.is_empty(), "WASAPI PCM frame must be non-empty");
+                    assert!(
+                        samples.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                        "WASAPI samples must be finite normalized f32 in [-1.0, 1.0]"
+                    );
+                }
+                Ok(AudioFrameEvent::DeviceError(_)) | Ok(AudioFrameEvent::Ended) => {}
+                Err(err) => panic!("WASAPI capture timed out or disconnected unexpectedly: {err}"),
+            }
+            handle.stop();
+            drop(handle);
+        }
+        Err(HostError::AudioCapture(msg)) => {
+            // Headless hosts without a default microphone must fail fast and cleanly.
+            assert!(!msg.is_empty());
+        }
+        Err(other) => panic!("unexpected WASAPI error variant: {other:?}"),
+    }
 }

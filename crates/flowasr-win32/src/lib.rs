@@ -1,18 +1,19 @@
+pub mod audio;
 pub mod hotkey;
 pub mod injector;
 pub mod tray;
 
 #[cfg(windows)]
 pub mod host {
+    use crate::audio::win32_wasapi;
     use crate::hotkey::{HookSharedState, KeyboardHookGuard};
     use crate::injector::PacedInjector;
     use crate::tray::win32_tray::{SystemTray, TrayMessenger};
     use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
-    use flowasr_core::traits::{AudioFrameEvent, AudioStreamHandle, DesktopHost, HostError};
+    use flowasr_core::traits::{AudioStreamHandle, DesktopHost, HostError};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
-    use std::thread;
     use std::time::Duration;
 
     /// Native Windows 11 implementation of the `DesktopHost` seam.
@@ -22,7 +23,6 @@ pub mod host {
         injector: PacedInjector,
         tray_messenger: TrayMessenger,
         auto_start_stub: AtomicBool,
-        placeholder_tick_interval: Duration,
     }
 
     impl Win32DesktopHost {
@@ -42,7 +42,6 @@ pub mod host {
                 injector: PacedInjector::new(),
                 tray_messenger,
                 auto_start_stub: AtomicBool::new(false),
-                placeholder_tick_interval: Duration::from_millis(220),
             });
 
             Ok((host, event_rx, tray))
@@ -86,30 +85,7 @@ pub mod host {
         }
 
         fn start_audio_capture(&self) -> Result<AudioStreamHandle, HostError> {
-            // Walking-skeleton placeholder audio ticker (replaced by WASAPI capture in Ticket #6).
-            let (tx, handle, stop_flag) = AudioStreamHandle::channel();
-            let interval = self.placeholder_tick_interval;
-            thread::Builder::new()
-                .name("flowasr-skeleton-audio-ticker".to_string())
-                .spawn(move || {
-                    while !stop_flag.load(Ordering::Acquire) {
-                        if tx.send(AudioFrameEvent::Pcm16k(vec![0.0; 1600])).is_err() {
-                            break;
-                        }
-                        let mut slept = Duration::ZERO;
-                        let step = Duration::from_millis(20);
-                        while slept < interval && !stop_flag.load(Ordering::Acquire) {
-                            thread::sleep(step);
-                            slept += step;
-                        }
-                    }
-                    let _ = tx.send(AudioFrameEvent::Ended);
-                })
-                .map_err(|e| {
-                    HostError::AudioCapture(format!("failed to start audio ticker thread: {e}"))
-                })?;
-
-            Ok(handle)
+            win32_wasapi::start_wasapi_capture()
         }
 
         fn inject_text_paced(

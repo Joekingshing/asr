@@ -1,7 +1,7 @@
 use flowasr_core::config::AppConfig;
 use flowasr_core::domain::{
-    CapsuleState, HostEvent, SessionPhase, TriggerHotkey, TriggerKey, TriggerMode,
-    FLOWASR_INJECT_MAGIC, VK_ESCAPE_CODE,
+    CapsuleState, HostEvent, Segment, SessionPhase, StreamingUpdate, TriggerHotkey, TriggerKey,
+    TriggerMode, FLOWASR_INJECT_MAGIC, VK_ESCAPE_CODE,
 };
 use flowasr_core::placeholder::PlaceholderInferenceBackend;
 use flowasr_core::session::DictationController;
@@ -368,4 +368,262 @@ fn placeholder_inference_backend_streams_bilingual_and_emoji_text_for_walking_sk
         "placeholder Live Stream should include Chinese text: {}",
         input.text()
     );
+}
+
+#[test]
+fn continuous_streaming_splits_multiple_segments_tracks_live_amplitude_and_flushes_final_syllable() {
+    let config = AppConfig {
+        typing_pace_ms: 0,
+        ..AppConfig::default()
+    };
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::new());
+
+    let seg0_pcm = vec![0.25f32; 3200];
+    let seg1_pcm = vec![0.35f32; 2400];
+
+    backend.streaming_factory().enqueue_update(StreamingUpdate {
+        live_stream_delta: "你好".to_string(),
+        completed_segment: None,
+        audio_level: 0.72,
+    });
+    backend.streaming_factory().enqueue_update(StreamingUpdate {
+        live_stream_delta: "世界".to_string(),
+        completed_segment: Some(Segment {
+            index: 0,
+            audio_pcm_16k: seg0_pcm.clone(),
+            live_stream_text: "你好世界".to_string(),
+        }),
+        audio_level: 0.01,
+    });
+    backend.streaming_factory().enqueue_update(StreamingUpdate {
+        live_stream_delta: "改成绿色".to_string(),
+        completed_segment: None,
+        audio_level: 0.55,
+    });
+    // Final syllable "吧" is decoded when tail padding flushes the stream on session stop.
+    backend.streaming_factory().set_flush_segment(Some(Segment {
+        index: 1,
+        audio_pcm_16k: seg1_pcm.clone(),
+        live_stream_text: "改成绿色吧".to_string(),
+    }));
+
+    let mut controller =
+        DictationController::new(config, host.clone(), backend).expect("init controller");
+
+    // Start Dictation Session.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 40);
+    controller.drain_events(&host).expect("start");
+    assert_eq!(controller.live_audio_level(), 0.0);
+
+    // First speech frame updates live mic amplitude and types first delta.
+    host.push_audio_frame(vec![0.2; 1600]);
+    controller.pump_audio().expect("frame 1");
+    assert!((controller.live_audio_level() - 0.72).abs() < 1e-5);
+    assert_eq!(host.input_box_snapshot().text(), "你好");
+    assert_eq!(controller.completed_segments().len(), 0);
+
+    // Pause frame completes Segment 0 with its 16 kHz PCM slice and live transcript.
+    host.push_audio_frame(vec![0.0; 1600]);
+    controller.pump_audio().expect("frame 2");
+    assert!((controller.live_audio_level() - 0.01).abs() < 1e-5);
+    assert_eq!(host.input_box_snapshot().text(), "你好世界");
+    assert_eq!(controller.completed_segments().len(), 1);
+    assert_eq!(controller.completed_segments()[0].index, 0);
+    assert_eq!(controller.completed_segments()[0].audio_pcm_16k, seg0_pcm);
+    assert_eq!(controller.completed_segments()[0].live_stream_text, "你好世界");
+    assert_eq!(controller.active_session().unwrap().segments_completed, 1);
+
+    // Second segment starts streaming.
+    host.push_audio_frame(vec![0.3; 1600]);
+    controller.pump_audio().expect("frame 3");
+    assert!((controller.live_audio_level() - 0.55).abs() < 1e-5);
+    assert_eq!(host.input_box_snapshot().text(), "你好世界改成绿色");
+
+    // Stopping flushes Segment 1 and types only the untyped final syllable "吧".
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 2000);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 2040);
+    controller.drain_events(&host).expect("stop");
+
+    assert_eq!(controller.phase(), SessionPhase::Idle);
+    assert_eq!(controller.live_audio_level(), 0.0);
+    assert_eq!(host.input_box_snapshot().text(), "你好世界改成绿色吧");
+
+    let completed = controller.last_completed_session().expect("completed session");
+    assert_eq!(completed.segments_completed, 2);
+    assert_eq!(completed.injected_buffer.as_str(), "你好世界改成绿色吧");
+
+    let segments = controller.last_completed_segments();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].index, 0);
+    assert_eq!(segments[1].index, 1);
+    assert_eq!(segments[1].audio_pcm_16k, seg1_pcm);
+    assert_eq!(segments[1].live_stream_text, "改成绿色吧");
+}
+
+#[test]
+fn long_silence_auto_stop_is_disabled_by_default_and_stops_toggle_session_when_configured() {
+    // Part A: Default Toggle config (long_silence_auto_stop_secs = None) never auto-stops on silence.
+    let default_cfg = AppConfig::default();
+    assert_eq!(default_cfg.long_silence_auto_stop_secs, None);
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::new());
+    let mut controller =
+        DictationController::new(default_cfg, host.clone(), backend).expect("init default");
+
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 40);
+    controller.drain_events(&host).expect("start default");
+
+    // Feed 60 seconds of silence (600 x 100 ms frames at 16 kHz).
+    for _ in 0..600 {
+        host.push_audio_frame(vec![0.0; 1600]);
+    }
+    controller.pump_audio().expect("pump 60s silence");
+    assert_eq!(
+        controller.phase(),
+        SessionPhase::Listening,
+        "Toggle mode must NOT auto-stop by default during long silence"
+    );
+    assert!(!controller.auto_stopped_by_long_silence());
+    assert_eq!(controller.silence_elapsed(), Duration::from_secs(60));
+
+    // Part B: Configured long_silence_auto_stop_secs = Some(2) auto-stops after 2s continuous silence.
+    let auto_stop_cfg = AppConfig {
+        trigger_mode: TriggerMode::Toggle,
+        long_silence_auto_stop_secs: Some(2),
+        typing_pace_ms: 0,
+        ..AppConfig::default()
+    };
+    let host2 = Arc::new(FakeDesktopHost::new());
+    let backend2 = Arc::new(FakeInferenceBackend::new());
+    // Frame 0: speech (0.5s)
+    backend2.streaming_factory().enqueue_update(StreamingUpdate {
+        live_stream_delta: "第一句".to_string(),
+        completed_segment: None,
+        audio_level: 0.45,
+    });
+    // Frames 1..=3: 1.5s of silence (< 2s threshold)
+    for _ in 0..3 {
+        backend2.streaming_factory().enqueue_update(StreamingUpdate {
+            live_stream_delta: String::new(),
+            completed_segment: None,
+            audio_level: 0.005,
+        });
+    }
+    // Frame 4: speech again (0.2s) -> resets silence clock!
+    backend2.streaming_factory().enqueue_update(StreamingUpdate {
+        live_stream_delta: "第二句".to_string(),
+        completed_segment: None,
+        audio_level: 0.30,
+    });
+    // Remaining frames default to StreamingUpdate::default() (audio_level = 0.0).
+    backend2.streaming_factory().set_flush_segment(Some(Segment {
+        index: 0,
+        audio_pcm_16k: vec![0.1; 1600],
+        live_stream_text: "第一句第二句".to_string(),
+    }));
+
+    let mut controller2 =
+        DictationController::new(auto_stop_cfg, host2.clone(), backend2).expect("init auto-stop");
+
+    host2.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host2.release_physical_key(TriggerKey::RightAlt.vk_code(), 40);
+    controller2.drain_events(&host2).expect("start auto-stop");
+
+    // Speech (0.5s) + 1.5s silence -> still listening.
+    host2.push_audio_frame(vec![0.2; 8000]);
+    for _ in 0..3 {
+        host2.push_audio_frame(vec![0.0; 8000]);
+    }
+    controller2.pump_audio().expect("pump 1.5s silence");
+    assert_eq!(controller2.phase(), SessionPhase::Listening);
+    assert_eq!(controller2.silence_elapsed(), Duration::from_millis(1500));
+
+    // Speech (0.2s) resets silence elapsed to zero.
+    host2.push_audio_frame(vec![0.2; 3200]);
+    controller2.pump_audio().expect("pump speech reset");
+    assert_eq!(controller2.silence_elapsed(), Duration::ZERO);
+
+    // 2.0s of continuous silence triggers automatic stop and final flush.
+    for _ in 0..4 {
+        host2.push_audio_frame(vec![0.0; 8000]);
+    }
+    controller2.pump_audio().expect("pump 2s silence auto-stop");
+
+    assert_eq!(controller2.phase(), SessionPhase::Idle);
+    assert!(controller2.auto_stopped_by_long_silence());
+    assert!(host2.is_audio_capture_stopped());
+    assert_eq!(host2.last_capsule_state(), Some(CapsuleState::Hidden));
+    assert!(controller2.last_completed_session().is_some());
+    assert_eq!(controller2.last_completed_segments().len(), 1);
+}
+
+#[test]
+fn microphone_disconnect_error_and_unexpected_stream_end_recover_cleanly_without_hanging_session() {
+    let config = AppConfig {
+        typing_pace_ms: 0,
+        ..AppConfig::default()
+    };
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::with_live_stream_deltas(["测试"]));
+    let mut controller =
+        DictationController::new(config, host.clone(), backend).expect("init controller");
+
+    // Scenario A: No microphone available when Trigger Hotkey is pressed.
+    host.set_start_audio_error(Some("no default capture endpoint".to_string()));
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 30);
+    let err = controller.drain_events(&host);
+    assert!(err.is_err(), "missing microphone should surface HostError::AudioCapture");
+    assert_eq!(controller.phase(), SessionPhase::Idle);
+    assert!(controller.active_session().is_none());
+    assert_eq!(host.last_capsule_state(), Some(CapsuleState::Hidden));
+
+    // Scenario B: Microphone connects, session starts, then mid-session DeviceError occurs.
+    host.set_start_audio_error(None);
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 100);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 130);
+    controller.drain_events(&host).expect("start after mic returns");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    host.push_audio_frame(vec![0.2; 1600]);
+    host.push_audio_error("USB microphone unplugged");
+    controller.pump_audio().expect("pump device error");
+
+    assert_eq!(controller.phase(), SessionPhase::Idle);
+    assert!(controller.active_session().is_none());
+    assert!(host.is_audio_capture_stopped());
+    assert_eq!(controller.live_audio_level(), 0.0);
+    assert!(host
+        .notifications()
+        .iter()
+        .any(|(_, body)| body.contains("USB microphone unplugged")));
+
+    // Scenario C: Unexpected capture channel drop (AudioFrameEvent::Ended / Disconnected)
+    // must NEVER hang a Dictation Session in Listening phase.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 300);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 330);
+    controller.drain_events(&host).expect("start session 2");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    host.push_audio_frame(vec![0.2; 1600]);
+    host.disconnect_audio_stream();
+    controller.pump_audio().expect("pump unexpected disconnect");
+
+    assert_eq!(
+        controller.phase(),
+        SessionPhase::Idle,
+        "unexpected audio stream termination must exit Listening cleanly"
+    );
+    assert!(controller.active_session().is_none());
+    assert!(host.is_audio_capture_stopped());
+    assert_eq!(host.last_capsule_state(), Some(CapsuleState::Hidden));
+
+    // A fresh Dictation Session can still start immediately after recovery.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 600);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 630);
+    controller.drain_events(&host).expect("start session 3");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
 }
