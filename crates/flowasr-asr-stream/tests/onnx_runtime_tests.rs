@@ -38,7 +38,7 @@ fn onnx_session_returns_io_error_for_missing_file() {
 
 #[ignore = "requires downloaded sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20 ONNX files"]
 #[test]
-fn real_zipformer_onnx_models_execute_under_150ms_per_chunk() {
+fn real_zipformer_onnx_models_execute_under_150ms_per_window() {
     let model_dir = std::env::var("FLOWASR_ZIPFORMER_DIR").unwrap_or_else(|_| {
         if cfg!(windows) {
             r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\models\sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20".to_string()
@@ -89,10 +89,10 @@ fn real_zipformer_onnx_models_execute_under_150ms_per_chunk() {
         states = outs;
     }
     let avg_warm_ms: f64 = step_ms[1..].iter().sum::<f64>() / (step_ms.len() - 1) as f64;
-    println!("Warm average encoder chunk latency: {avg_warm_ms:.2} ms");
+    println!("Warm average encoder window latency: {avg_warm_ms:.2} ms");
     assert!(
         avg_warm_ms < 150.0,
-        "encoder chunk latency must be < 150 ms, got {avg_warm_ms:.2} ms"
+        "encoder window latency must be < 150 ms, got {avg_warm_ms:.2} ms"
     );
 
     let dec_outs = dec

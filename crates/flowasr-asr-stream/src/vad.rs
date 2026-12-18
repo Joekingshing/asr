@@ -130,7 +130,7 @@ impl PauseSegmentDetector {
         &self.config
     }
 
-    /// Processes a chunk of 16 kHz mono PCM samples.
+    /// Processes a frame of 16 kHz mono PCM samples.
     pub fn process_frame(&mut self, samples: &[f32]) -> VadUpdate {
         if samples.is_empty() {
             return VadUpdate {

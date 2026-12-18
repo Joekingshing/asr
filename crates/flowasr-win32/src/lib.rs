@@ -1,50 +1,96 @@
 pub mod audio;
+pub mod autostart;
+pub mod capsule;
 pub mod hotkey;
 pub mod injector;
+pub mod safety_guard;
+pub mod settings_window;
 pub mod tray;
 
 #[cfg(windows)]
 pub mod host {
     use crate::audio::win32_wasapi;
+    use crate::autostart::win32_autostart::AutoStartRegistry;
     use crate::hotkey::{HookSharedState, KeyboardHookGuard};
     use crate::injector::PacedInjector;
+    use crate::safety_guard::{current_foreground_hwnd, SafetyGuardHooks, SafetyGuardState};
     use crate::tray::win32_tray::{SystemTray, TrayMessenger};
     use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
     use flowasr_core::traits::{AudioStreamHandle, DesktopHost, HostError};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
     use std::time::Duration;
 
+    const NO_ABORTED_PROGRESS: usize = usize::MAX;
+
     /// Native Windows 11 implementation of the `DesktopHost` seam.
     pub struct Win32DesktopHost {
         hook_shared: Arc<HookSharedState>,
+        safety_guard: Arc<SafetyGuardState>,
         _hook_guard: KeyboardHookGuard,
+        _safety_guard_hooks: SafetyGuardHooks,
         injector: PacedInjector,
+        last_aborted_progress: AtomicUsize,
         tray_messenger: TrayMessenger,
-        auto_start_stub: AtomicBool,
+        autostart: AutoStartRegistry,
     }
 
     impl Win32DesktopHost {
-        /// Initializes the native Windows System Tray (on the current thread) and installs
-        /// the dedicated `WH_KEYBOARD_LL` Trigger Hotkey hook thread.
+        /// Initializes the native Windows System Tray (on the current thread), bottom status
+        /// capsule, lazily-created Settings window, current-user Windows `Run` auto-start
+        /// persistence, the dedicated `WH_KEYBOARD_LL` Trigger Hotkey hook thread, and the
+        /// `WH_MOUSE_LL` / `EVENT_SYSTEM_FOREGROUND` Safety Guard hooks.
         pub fn start(
             initial_hotkey: TriggerHotkey,
         ) -> Result<(Arc<Self>, Receiver<HostEvent>, SystemTray), HostError> {
+            Self::start_with_autostart(initial_hotkey, AutoStartRegistry::new())
+        }
+
+        /// Initializes `Win32DesktopHost` using a custom `AutoStartRegistry` target (enables
+        /// isolated registry tests without modifying the user's real `FlowASR` Run entry).
+        pub fn start_with_autostart(
+            initial_hotkey: TriggerHotkey,
+            autostart: AutoStartRegistry,
+        ) -> Result<(Arc<Self>, Receiver<HostEvent>, SystemTray), HostError> {
             let (event_tx, event_rx) = mpsc::channel::<HostEvent>();
-            let (tray, tray_messenger) = SystemTray::create(event_tx.clone())?;
-            let hook_shared = Arc::new(HookSharedState::new(&initial_hotkey));
-            let hook_guard = KeyboardHookGuard::spawn(Arc::clone(&hook_shared), event_tx)?;
+            let initial_auto_start = autostart.is_enabled().unwrap_or(false);
+            let safety_guard = Arc::new(SafetyGuardState::new());
+            let hook_shared = Arc::new(HookSharedState::new(
+                &initial_hotkey,
+                Arc::clone(&safety_guard),
+            ));
+            let (tray, tray_messenger) = SystemTray::create(
+                event_tx.clone(),
+                initial_hotkey,
+                initial_auto_start,
+                Arc::clone(&hook_shared.capture_target_hwnd),
+            )?;
+            let hook_guard = KeyboardHookGuard::spawn(Arc::clone(&hook_shared), event_tx.clone())?;
+            let safety_guard_hooks = SafetyGuardHooks::spawn(Arc::clone(&safety_guard), event_tx)?;
 
             let host = Arc::new(Self {
                 hook_shared,
+                safety_guard,
                 _hook_guard: hook_guard,
+                _safety_guard_hooks: safety_guard_hooks,
                 injector: PacedInjector::new(),
+                last_aborted_progress: AtomicUsize::new(NO_ABORTED_PROGRESS),
                 tray_messenger,
-                auto_start_stub: AtomicBool::new(false),
+                autostart,
             });
 
             Ok((host, event_rx, tray))
+        }
+
+        /// Returns whether the System Tray menu's `Auto-Start on Login` item is currently checked.
+        pub fn is_tray_auto_start_checked(&self) -> bool {
+            self.tray_messenger.is_auto_start_checked()
+        }
+
+        /// Exposes the shared lock-free Safety Guard state for diagnostic/seam testing.
+        pub fn safety_guard_state(&self) -> &Arc<SafetyGuardState> {
+            &self.safety_guard
         }
 
         /// Requests the System Tray message loop to exit cleanly.
@@ -58,6 +104,7 @@ pub mod host {
             self.hook_shared
                 .trigger_vk
                 .store(hotkey.primary_vk(), Ordering::Release);
+            self.tray_messenger.sync_hotkey(&hotkey);
             Ok(())
         }
 
@@ -66,21 +113,20 @@ pub mod host {
                 .session_active
                 .store(active, Ordering::Release);
             if active {
-                self.hook_shared
-                    .safety_guard_cancel
-                    .store(false, Ordering::Release);
+                self.safety_guard.reset_cancel();
+                self.last_aborted_progress
+                    .store(NO_ABORTED_PROGRESS, Ordering::Release);
             }
         }
 
         fn set_safety_guard_active(&self, active: bool) -> Result<(), HostError> {
             if active {
-                self.hook_shared
-                    .safety_guard_cancel
-                    .store(false, Ordering::Release);
+                self.last_aborted_progress
+                    .store(NO_ABORTED_PROGRESS, Ordering::Release);
+                self.safety_guard.arm(current_foreground_hwnd());
+            } else {
+                self.safety_guard.disarm();
             }
-            self.hook_shared
-                .safety_guard_active
-                .store(active, Ordering::Release);
             Ok(())
         }
 
@@ -94,33 +140,59 @@ pub mod host {
             pace: Duration,
             shift_enter_newlines: bool,
         ) -> Result<usize, HostError> {
-            self.injector.inject_text_paced(
-                text,
-                pace,
-                shift_enter_newlines,
-                &self.hook_shared.safety_guard_cancel,
-            )
+            self.last_aborted_progress
+                .store(NO_ABORTED_PROGRESS, Ordering::Release);
+            self.injector
+                .inject_text_paced_with_progress(
+                    text,
+                    pace,
+                    shift_enter_newlines,
+                    self.safety_guard.cancel_flag(),
+                )
+                .map_err(|(completed, err)| {
+                    if matches!(err, HostError::AbortedBySafetyGuard) {
+                        self.last_aborted_progress
+                            .store(completed, Ordering::Release);
+                    }
+                    err
+                })
         }
 
         fn send_backspaces_paced(&self, count: usize, pace: Duration) -> Result<usize, HostError> {
-            self.injector.send_backspaces_paced(
-                count,
-                pace,
-                &self.hook_shared.safety_guard_cancel,
-            )
+            self.last_aborted_progress
+                .store(NO_ABORTED_PROGRESS, Ordering::Release);
+            self.injector
+                .send_backspaces_paced_with_progress(count, pace, self.safety_guard.cancel_flag())
+                .map_err(|(completed, err)| {
+                    if matches!(err, HostError::AbortedBySafetyGuard) {
+                        self.last_aborted_progress
+                            .store(completed, Ordering::Release);
+                    }
+                    err
+                })
+        }
+
+        fn last_aborted_operation_progress(&self) -> Option<usize> {
+            let val = self.last_aborted_progress.load(Ordering::Acquire);
+            (val != NO_ABORTED_PROGRESS).then_some(val)
         }
 
         fn get_auto_start(&self) -> Result<bool, HostError> {
-            Ok(self.auto_start_stub.load(Ordering::Acquire))
+            self.autostart.is_enabled()
         }
 
         fn set_auto_start(&self, enabled: bool) -> Result<(), HostError> {
-            self.auto_start_stub.store(enabled, Ordering::Release);
+            self.autostart.set_enabled_for_current_exe(enabled)?;
+            self.tray_messenger.sync_auto_start(enabled);
             Ok(())
         }
 
         fn update_capsule(&self, state: CapsuleState) {
             self.tray_messenger.update_capsule(&state);
+        }
+
+        fn show_settings_window(&self, hotkey: &TriggerHotkey, auto_start: bool) {
+            self.tray_messenger.open_settings(hotkey, auto_start);
         }
 
         fn notify_tray(&self, title: &str, body: &str) {
@@ -131,3 +203,7 @@ pub mod host {
 
 #[cfg(windows)]
 pub use host::Win32DesktopHost;
+#[cfg(windows)]
+pub use tray::win32_tray::{
+    notify_existing_instance_to_open_settings, InstanceAcquisition, SingleInstanceGuard,
+};

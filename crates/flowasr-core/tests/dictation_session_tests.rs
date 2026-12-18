@@ -7,8 +7,25 @@ use flowasr_core::placeholder::PlaceholderInferenceBackend;
 use flowasr_core::session::DictationController;
 use flowasr_core::testing::{FakeDesktopHost, FakeInferenceBackend, SimulatedKeystroke};
 use flowasr_core::traits::DesktopHost;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+fn unique_session_temp_dir(label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "flowasr_session_test_{}_{}_{}",
+        label,
+        std::process::id(),
+        n
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
 
 #[test]
 fn toggle_mode_starts_and_stops_dictation_session_and_suppresses_trigger_hotkey() {
@@ -448,11 +465,11 @@ fn continuous_streaming_splits_multiple_segments_tracks_live_amplitude_and_flush
 
     assert_eq!(controller.phase(), SessionPhase::Idle);
     assert_eq!(controller.live_audio_level(), 0.0);
-    assert_eq!(host.input_box_snapshot().text(), "你好世界改成绿色吧");
+    assert_eq!(host.input_box_snapshot().text(), "你好世界 改成绿色吧");
 
     let completed = controller.last_completed_session().expect("completed session");
     assert_eq!(completed.segments_completed, 2);
-    assert_eq!(completed.injected_buffer.as_str(), "你好世界改成绿色吧");
+    assert_eq!(completed.injected_buffer.as_str(), "你好世界 改成绿色吧");
 
     let segments = controller.last_completed_segments();
     assert_eq!(segments.len(), 2);
@@ -626,4 +643,232 @@ fn microphone_disconnect_error_and_unexpected_stream_end_recover_cleanly_without
     host.release_physical_key(TriggerKey::RightAlt.vk_code(), 630);
     controller.drain_events(&host).expect("start session 3");
     assert_eq!(controller.phase(), SessionPhase::Listening);
+}
+
+#[test]
+fn settings_hotkey_rebinding_persists_to_config_toml_and_hot_reloads_live_hook() {
+    let dir = unique_session_temp_dir("hotkey_rebind");
+    let config_path = dir.join("config.toml");
+    let config = AppConfig::load_or_create(&config_path).expect("create initial commented config");
+    assert_eq!(config.trigger_hotkey, TriggerHotkey::single(TriggerKey::RightAlt));
+
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::new());
+    let mut controller = DictationController::with_config_path(
+        config,
+        config_path.clone(),
+        host.clone(),
+        backend,
+    )
+    .expect("init controller with config path");
+
+    // Open Settings via System Tray click.
+    host.push_host_event(HostEvent::TrayOpenSettingsRequested);
+    controller.drain_events(&host).expect("open settings");
+    assert!(host.is_settings_window_open());
+    assert_eq!(
+        host.settings_displayed_hotkey(),
+        Some(TriggerHotkey::single(TriggerKey::RightAlt))
+    );
+
+    // Rebind Trigger Hotkey to CapsLock via Settings window.
+    host.push_host_event(HostEvent::SettingsTriggerHotkeyChanged(
+        TriggerHotkey::single(TriggerKey::CapsLock),
+    ));
+    controller.drain_events(&host).expect("rebind hotkey");
+
+    // 1. Live hook & controller config immediately switched to CapsLock without restarting.
+    assert_eq!(
+        controller.config().trigger_hotkey,
+        TriggerHotkey::single(TriggerKey::CapsLock)
+    );
+    assert_eq!(
+        host.registered_trigger_hotkey(),
+        Some(TriggerHotkey::single(TriggerKey::CapsLock))
+    );
+    assert_eq!(
+        host.settings_displayed_hotkey(),
+        Some(TriggerHotkey::single(TriggerKey::CapsLock))
+    );
+
+    // 2. Old hotkey (Right Alt) now passes through untouched; new hotkey (CapsLock) starts dictation.
+    let old_key = host.press_physical_key(TriggerKey::RightAlt.vk_code(), 100);
+    assert!(!old_key.suppress_os_key, "old Trigger Hotkey must no longer be suppressed");
+    controller.drain_events(&host).expect("ignore old key");
+    assert_eq!(controller.phase(), SessionPhase::Idle);
+
+    let new_key_down = host.press_physical_key(TriggerKey::CapsLock.vk_code(), 200);
+    assert!(new_key_down.suppress_os_key, "new Trigger Hotkey must be suppressed immediately");
+    controller.drain_events(&host).expect("start with new hotkey");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    // 3. config.toml was persisted immediately while preserving default comments.
+    let raw = fs::read_to_string(&config_path).expect("read persisted config.toml");
+    assert!(raw.contains("# FlowASR Configuration"), "comments must be preserved");
+    let reloaded = AppConfig::load_or_create(&config_path).expect("reload persisted config");
+    assert_eq!(
+        reloaded.trigger_hotkey,
+        TriggerHotkey::single(TriggerKey::CapsLock)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_start_toggle_stays_synchronized_across_settings_window_and_system_tray() {
+    let config = AppConfig::default();
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::new());
+    let mut controller =
+        DictationController::new(config, host.clone(), backend).expect("init controller");
+
+    // Initially disabled across host, tray menu, and settings window.
+    assert!(!host.get_auto_start().expect("get auto_start"));
+    assert!(!host.tray_auto_start_checked());
+
+    // Open Settings window; reflects current disabled state.
+    host.push_host_event(HostEvent::TrayOpenSettingsRequested);
+    controller.drain_events(&host).expect("open settings");
+    assert!(host.is_settings_window_open());
+    assert!(!host.settings_auto_start_checked());
+
+    // Toggle ON from Settings window -> host, tray menu, and settings all synchronize to ON.
+    host.push_host_event(HostEvent::SettingsAutoStartChanged(true));
+    controller.drain_events(&host).expect("settings enable auto-start");
+    assert!(host.get_auto_start().expect("auto-start enabled"));
+    assert!(host.tray_auto_start_checked());
+    assert!(host.settings_auto_start_checked());
+
+    // Toggle OFF from System Tray right-click menu -> host, tray menu, and open Settings all sync to OFF.
+    host.push_host_event(HostEvent::TrayToggleAutoStartRequested);
+    controller.drain_events(&host).expect("tray toggle auto-start off");
+    assert!(!host.get_auto_start().expect("auto-start disabled"));
+    assert!(!host.tray_auto_start_checked());
+    assert!(!host.settings_auto_start_checked());
+
+    // Close Settings window, toggle ON from Tray, then re-open Settings -> opens checked.
+    host.close_settings_window();
+    assert!(!host.is_settings_window_open());
+    assert!(!controller.is_quit_requested());
+
+    host.push_host_event(HostEvent::TrayToggleAutoStartRequested);
+    controller.drain_events(&host).expect("tray toggle auto-start on");
+    assert!(host.get_auto_start().expect("auto-start re-enabled"));
+    assert!(host.tray_auto_start_checked());
+
+    host.push_host_event(HostEvent::TrayOpenSettingsRequested);
+    controller.drain_events(&host).expect("reopen settings");
+    assert!(host.is_settings_window_open());
+    assert!(host.settings_auto_start_checked());
+}
+
+#[test]
+fn closing_settings_window_hides_to_tray_without_disrupting_active_dictation_session() {
+    let config = AppConfig::default();
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::with_live_stream_deltas(["hello ", "FlowASR"]));
+    let mut controller =
+        DictationController::new(config, host.clone(), backend).expect("init controller");
+
+    // Start a Dictation Session.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 30);
+    controller.drain_events(&host).expect("start session");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    host.push_audio_frame(vec![0.2; 160]);
+    controller.pump_audio().expect("pump first delta");
+
+    // Open and then close the Settings window with X while dictation is active.
+    host.push_host_event(HostEvent::TrayOpenSettingsRequested);
+    controller.drain_events(&host).expect("open settings");
+    assert!(host.is_settings_window_open());
+
+    host.close_settings_window();
+    assert!(!host.is_settings_window_open());
+    assert!(!controller.is_quit_requested());
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    // Dictation continues uninterrupted after closing Settings.
+    host.push_audio_frame(vec![0.3; 160]);
+    controller.pump_audio().expect("pump second delta");
+    assert_eq!(host.input_box_snapshot().text(), "hello FlowASR");
+}
+
+#[test]
+fn capsule_transitions_across_session_start_live_amplitude_revision_completion_and_esc_cancel() {
+    let config = AppConfig::default();
+    let host = Arc::new(FakeDesktopHost::new());
+    let backend = Arc::new(FakeInferenceBackend::with_streaming_updates(vec![
+        StreamingUpdate {
+            live_stream_delta: "hi".to_string(),
+            completed_segment: None,
+            audio_level: 0.25,
+        },
+        StreamingUpdate {
+            live_stream_delta: " there".to_string(),
+            completed_segment: None,
+            audio_level: 1.5, // out-of-range amplitude must clamp to 1.0
+        },
+        StreamingUpdate {
+            live_stream_delta: "".to_string(),
+            completed_segment: None,
+            audio_level: f32::NAN, // NaN amplitude must sanitize to 0.0
+        },
+    ]));
+    let mut controller =
+        DictationController::new(config, host.clone(), backend).expect("init controller");
+
+    // 1. Initial idle state: capsule hidden.
+    assert_eq!(host.capsule_history(), vec![CapsuleState::Hidden]);
+
+    // 2. Start Dictation Session -> Listening(0.0), live amplitude updates, then normal stop -> Revising -> Hidden.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 30);
+    controller.drain_events(&host).expect("start session 1");
+
+    host.push_audio_frame(vec![0.1; 160]);
+    host.push_audio_frame(vec![0.9; 160]);
+    host.push_audio_frame(vec![0.0; 160]);
+    controller.pump_audio().expect("pump live amplitude");
+
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 500);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 520);
+    controller.drain_events(&host).expect("stop session 1");
+
+    assert_eq!(
+        host.capsule_history(),
+        vec![
+            CapsuleState::Hidden,
+            CapsuleState::Listening { audio_level: 0.0 },
+            CapsuleState::Listening { audio_level: 0.25 },
+            CapsuleState::Listening { audio_level: 1.0 },
+            CapsuleState::Listening { audio_level: 0.0 },
+            CapsuleState::Revising,
+            CapsuleState::Hidden,
+        ]
+    );
+
+    // 3. Start second Dictation Session, update amplitude, then cancel via Esc -> Hidden directly (no Revising).
+    let before_cancel_len = host.capsule_history().len();
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 1000);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 1020);
+    controller.drain_events(&host).expect("start session 2");
+
+    host.push_audio_frame(vec![0.5; 160]);
+    controller.pump_audio().expect("pump session 2");
+
+    host.press_physical_key(VK_ESCAPE_CODE, 1100);
+    host.release_physical_key(VK_ESCAPE_CODE, 1120);
+    controller.drain_events(&host).expect("esc cancel session 2");
+
+    let session2_transitions = &host.capsule_history()[before_cancel_len..];
+    assert_eq!(
+        session2_transitions,
+        &[
+            CapsuleState::Listening { audio_level: 0.0 },
+            CapsuleState::Listening { audio_level: 0.25 },
+            CapsuleState::Hidden,
+        ]
+    );
 }

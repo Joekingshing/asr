@@ -1583,7 +1583,7 @@ fn eval_reshape(a: &OnnxTensor, target: &[i64]) -> Result<OnnxTensor, OnnxError>
     }
 
     if let Some(idx) = infer_idx {
-        if known_prod == 0 || total % known_prod != 0 {
+        if known_prod == 0 || !total.is_multiple_of(known_prod) {
             return Err(OnnxError::Runtime(format!(
                 "cannot infer Reshape dim for len={total} and target={target:?}"
             )));

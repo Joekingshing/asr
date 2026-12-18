@@ -17,20 +17,20 @@ fn peak_mel_bin(frame: &[f32]) -> usize {
 }
 
 #[test]
-fn fbank_streaming_chunks_produce_identical_frames_to_batch_input() {
+fn fbank_streaming_packets_produce_identical_frames_to_batch_input() {
     let signal = sine_wave(800.0, 0.25, 16_000); // 1.0 s
 
     let mut batch = OnlineFbank::new(FbankConfig::default());
     batch.accept_waveform(&signal);
     batch.input_finished();
 
-    let mut chunked = OnlineFbank::new(FbankConfig::default());
-    for chunk in signal.chunks(317) {
-        chunked.accept_waveform(chunk);
+    let mut streamed = OnlineFbank::new(FbankConfig::default());
+    for packet in signal.chunks(317) {
+        streamed.accept_waveform(packet);
     }
-    chunked.input_finished();
+    streamed.input_finished();
 
-    assert_eq!(batch.num_frames_ready(), chunked.num_frames_ready());
+    assert_eq!(batch.num_frames_ready(), streamed.num_frames_ready());
     assert!(
         batch.num_frames_ready() >= 98 && batch.num_frames_ready() <= 101,
         "1.0 s at 10 ms shift should produce ~100 frames, got {}",
@@ -39,12 +39,12 @@ fn fbank_streaming_chunks_produce_identical_frames_to_batch_input() {
 
     for t in 0..batch.num_frames_ready() {
         let a = batch.get_frame(t).unwrap();
-        let b = chunked.get_frame(t).unwrap();
+        let b = streamed.get_frame(t).unwrap();
         assert_eq!(a.len(), 80);
         for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
             assert!(
                 (x - y).abs() < 1e-5,
-                "frame {t} bin {i} mismatch: batch={x}, chunked={y}"
+                "frame {t} bin {i} mismatch: batch={x}, streamed={y}"
             );
         }
     }

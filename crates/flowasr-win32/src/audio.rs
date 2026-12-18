@@ -242,7 +242,7 @@ pub mod win32_wasapi {
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     /// 40 ms of 16 kHz mono audio per emitted `AudioFrameEvent::Pcm16k` packet.
-    const CHUNK_SAMPLES_16K: usize = 640;
+    const PACKET_SAMPLES_16K: usize = 640;
     /// Shared-mode WASAPI buffer duration: 100 ms (in 100-nanosecond units).
     const BUFFER_DURATION_100NS: i64 = 1_000_000;
     /// Maximum retries when attempting seamless hot-swap after default device disconnect/change.
@@ -434,7 +434,7 @@ pub mod win32_wasapi {
             }
         };
 
-        let mut pending_16k: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES_16K * 4);
+        let mut pending_16k: Vec<f32> = Vec::with_capacity(PACKET_SAMPLES_16K * 4);
 
         'capture: while !stop_flag.load(Ordering::Acquire) {
             if let Some(ref ev) = active.event {
@@ -467,7 +467,7 @@ pub mod win32_wasapi {
 
             if need_reopen {
                 // Flush any already-captured samples before switching endpoints.
-                if !flush_pending_chunks(&mut pending_16k, &tx, true) {
+                if !flush_pending_packets(&mut pending_16k, &tx, true) {
                     break 'capture;
                 }
                 drop(active);
@@ -503,7 +503,7 @@ pub mod win32_wasapi {
             }
         }
 
-        let _ = flush_pending_chunks(&mut pending_16k, &tx, true);
+        let _ = flush_pending_packets(&mut pending_16k, &tx, true);
         let _ = tx.send(AudioFrameEvent::Ended);
 
         if registered_notifier {
@@ -588,7 +588,7 @@ pub mod win32_wasapi {
                 )));
             }
 
-            if !flush_pending_chunks(pending_16k, tx, false) {
+            if !flush_pending_packets(pending_16k, tx, false) {
                 return Ok(false);
             }
         }
@@ -596,14 +596,14 @@ pub mod win32_wasapi {
         Ok(true)
     }
 
-    fn flush_pending_chunks(
+    fn flush_pending_packets(
         pending_16k: &mut Vec<f32>,
         tx: &Sender<AudioFrameEvent>,
         flush_partial: bool,
     ) -> bool {
-        while pending_16k.len() >= CHUNK_SAMPLES_16K {
-            let chunk: Vec<f32> = pending_16k.drain(..CHUNK_SAMPLES_16K).collect();
-            if tx.send(AudioFrameEvent::Pcm16k(chunk)).is_err() {
+        while pending_16k.len() >= PACKET_SAMPLES_16K {
+            let packet: Vec<f32> = pending_16k.drain(..PACKET_SAMPLES_16K).collect();
+            if tx.send(AudioFrameEvent::Pcm16k(packet)).is_err() {
                 return false;
             }
         }

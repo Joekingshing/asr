@@ -260,3 +260,87 @@ fn real_zipformer_emits_two_clean_segments_across_pause_without_clipping_final_s
         last.live_stream_text
     );
 }
+
+#[ignore = "requires downloaded sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20 and local benchmark WAVs"]
+#[test]
+fn real_zipformer_drives_dictation_controller_live_stream_and_segment_capture_end_to_end() {
+    use flowasr_core::config::AppConfig;
+    use flowasr_core::domain::{SessionPhase, TriggerKey};
+    use flowasr_core::session::DictationController;
+    use flowasr_core::testing::{FakeDesktopHost, FakeGpuLifecycle};
+    use flowasr_core::traits::{GpuLifecycle, InferenceBackend, RevisionEngine, SecondPassAsr};
+    use std::sync::Arc;
+
+    struct ZipformerOnlyBackend {
+        factory: StreamingZipformerFactory,
+        gpu: FakeGpuLifecycle,
+    }
+
+    impl InferenceBackend for ZipformerOnlyBackend {
+        fn streaming_asr(&self) -> &dyn StreamingAsrFactory {
+            &self.factory
+        }
+        fn second_pass_asr(&self) -> Option<&dyn SecondPassAsr> {
+            None
+        }
+        fn revision_engine(&self) -> Option<&dyn RevisionEngine> {
+            None
+        }
+        fn gpu_lifecycle(&self) -> &dyn GpuLifecycle {
+            &self.gpu
+        }
+    }
+
+    let root = bench_root();
+    let model_dir = root.join("models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20");
+    let fix_pcm = read_wav_pcm_16k_mono(&root.join("asr-test/test_fix.wav"));
+
+    let factory =
+        StreamingZipformerFactory::load(&model_dir, VadConfig::default()).expect("load Zipformer");
+    let backend = Arc::new(ZipformerOnlyBackend {
+        factory,
+        gpu: FakeGpuLifecycle::new(0),
+    });
+    let host = Arc::new(FakeDesktopHost::new());
+    let config = AppConfig {
+        typing_pace_ms: 0,
+        ..AppConfig::default()
+    };
+    let mut controller =
+        DictationController::new(config, host.clone(), backend).expect("init controller");
+
+    // Start Dictation Session via Right Alt.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 10);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 40);
+    controller.drain_events(&host).expect("start");
+    assert_eq!(controller.phase(), SessionPhase::Listening);
+
+    let mut saw_nonzero_amplitude = false;
+    for packet in fix_pcm.chunks(640) {
+        host.push_audio_frame(packet.to_vec());
+        controller.pump_audio().expect("pump");
+        if controller.live_audio_level() > 0.1 {
+            saw_nonzero_amplitude = true;
+        }
+    }
+    assert!(saw_nonzero_amplitude, "live mic amplitude must be updated during speech");
+
+    // Stop Dictation Session via Right Alt -> flushes final syllables into target input box.
+    host.press_physical_key(TriggerKey::RightAlt.vk_code(), 9000);
+    host.release_physical_key(TriggerKey::RightAlt.vk_code(), 9040);
+    controller.drain_events(&host).expect("stop");
+
+    assert_eq!(controller.phase(), SessionPhase::Idle);
+    let typed = host.input_box_snapshot().text().to_string();
+    println!("[DictationController E2E] typed=\"{typed}\"");
+    assert!(
+        typed.contains("把这个按钮改成蓝色") && typed.contains("改成绿色吧"),
+        "end-to-end Live Stream typed unexpected text: {typed}"
+    );
+    assert_eq!(host.input_box_snapshot().raw_enter_count(), 0);
+    assert!(!controller.last_completed_segments().is_empty());
+    assert!(
+        controller.last_completed_segments()[0].audio_pcm_16k.len() > 32_000,
+        "completed Segment must carry raw 16 kHz PCM audio slice"
+    );
+}

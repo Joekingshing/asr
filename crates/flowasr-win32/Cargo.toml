@@ -8,7 +8,7 @@ license.workspace = true
 flowasr-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_Accessibility"] }
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",

@@ -1,12 +1,18 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigError};
+use crate::diff::plan_buffer_diff;
 use crate::domain::{
-    sanitize_live_stream_text, CapsuleState, DictationSession, HostEvent, InjectedBuffer, Segment,
-    SessionPhase, TriggerMode,
+    sanitize_live_stream_text, CapsuleState, DictationSession, HostEvent, InjectedBuffer,
+    RevisionOutput, Segment, SessionPhase, TriggerMode,
+};
+use crate::text::{
+    format_revision_text, is_session_clear_self_correction, join_session_transcript,
+    normalize_personal_vocabulary, parse_revision_sentinel,
 };
 use crate::traits::{
     AudioFrameEvent, AudioStreamHandle, DesktopHost, HostError, InferenceBackend, InferenceError,
     StreamingAsr,
 };
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,23 +26,27 @@ pub enum ControllerError {
     Host(#[from] HostError),
     #[error(transparent)]
     Inference(#[from] InferenceError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 /// Orchestrates Dictation Session lifecycle across the `DesktopHost` and `InferenceBackend` seams.
 pub struct DictationController {
     config: AppConfig,
+    config_path: Option<PathBuf>,
     host: Arc<dyn DesktopHost>,
     backend: Arc<dyn InferenceBackend>,
     active_session: Option<DictationSession>,
     last_completed_session: Option<DictationSession>,
     completed_segments: Vec<Segment>,
     last_completed_segments: Vec<Segment>,
-    current_segment_live_text: String,
     live_audio_level: f32,
     continuous_silence_samples: u64,
     auto_stopped_by_long_silence: bool,
     active_stream: Option<Box<dyn StreamingAsr>>,
     active_audio: Option<AudioStreamHandle>,
+    committed_session_text: String,
+    uncommitted_live_text: String,
     next_session_id: u64,
     trigger_pressed_at_ms: Option<u64>,
     hybrid_latched_toggle: bool,
@@ -49,24 +59,44 @@ impl DictationController {
         host: Arc<dyn DesktopHost>,
         backend: Arc<dyn InferenceBackend>,
     ) -> Result<Self, ControllerError> {
+        Self::init(config, None, host, backend)
+    }
+
+    pub fn with_config_path(
+        config: AppConfig,
+        config_path: PathBuf,
+        host: Arc<dyn DesktopHost>,
+        backend: Arc<dyn InferenceBackend>,
+    ) -> Result<Self, ControllerError> {
+        Self::init(config, Some(config_path), host, backend)
+    }
+
+    fn init(
+        config: AppConfig,
+        config_path: Option<PathBuf>,
+        host: Arc<dyn DesktopHost>,
+        backend: Arc<dyn InferenceBackend>,
+    ) -> Result<Self, ControllerError> {
         host.register_trigger_hotkey(config.trigger_hotkey.clone())?;
         host.set_session_active(false);
         host.update_capsule(CapsuleState::Hidden);
 
         Ok(Self {
             config,
+            config_path,
             host,
             backend,
             active_session: None,
             last_completed_session: None,
             completed_segments: Vec::new(),
             last_completed_segments: Vec::new(),
-            current_segment_live_text: String::new(),
             live_audio_level: 0.0,
             continuous_silence_samples: 0,
             auto_stopped_by_long_silence: false,
             active_stream: None,
             active_audio: None,
+            committed_session_text: String::new(),
+            uncommitted_live_text: String::new(),
             next_session_id: 1,
             trigger_pressed_at_ms: None,
             hybrid_latched_toggle: false,
@@ -76,6 +106,10 @@ impl DictationController {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -196,13 +230,20 @@ impl DictationController {
                 }
                 self.quit_requested = true;
             }
-            HostEvent::TrayOpenSettingsRequested => {}
+            HostEvent::TrayOpenSettingsRequested => {
+                let auto_start = self.host.get_auto_start()?;
+                self.host
+                    .show_settings_window(&self.config.trigger_hotkey, auto_start);
+            }
             HostEvent::TrayToggleAutoStartRequested => {
                 let current = self.host.get_auto_start()?;
                 self.host.set_auto_start(!current)?;
             }
             HostEvent::SettingsTriggerHotkeyChanged(new_hotkey) => {
                 self.host.register_trigger_hotkey(new_hotkey.clone())?;
+                if let Some(path) = self.config_path.as_deref() {
+                    AppConfig::persist_trigger_hotkey(path, &new_hotkey)?;
+                }
                 self.config.trigger_hotkey = new_hotkey;
             }
             HostEvent::SettingsAutoStartChanged(enabled) => {
@@ -284,10 +325,11 @@ impl DictationController {
         self.active_stream = Some(stream);
         self.active_audio = Some(audio);
         self.completed_segments.clear();
-        self.current_segment_live_text.clear();
         self.live_audio_level = 0.0;
         self.continuous_silence_samples = 0;
         self.auto_stopped_by_long_silence = false;
+        self.committed_session_text.clear();
+        self.uncommitted_live_text.clear();
         self.active_session = Some(DictationSession {
             id,
             phase: SessionPhase::Listening,
@@ -296,6 +338,7 @@ impl DictationController {
             safety_guard_tripped: false,
         });
         self.host.set_session_active(true);
+        self.host.set_safety_guard_active(true)?;
         self.host
             .update_capsule(CapsuleState::Listening { audio_level: 0.0 });
         Ok(())
@@ -322,14 +365,29 @@ impl DictationController {
         }
         self.host.update_capsule(CapsuleState::Revising);
 
-        if let Some(mut stream) = self.active_stream.take() {
-            if let Ok(Some(segment)) = stream.flush_segment() {
-                self.inject_trailing_segment_suffix(&segment.live_stream_text)?;
-                self.completed_segments.push(segment);
-                if let Some(session) = self.active_session.as_mut() {
-                    session.segments_completed += 1;
-                }
-            }
+        let flushed_segment = if let Some(mut stream) = self.active_stream.take() {
+            stream.flush_segment()?
+        } else {
+            None
+        };
+
+        let final_segment = match flushed_segment {
+            Some(seg) => Some(seg),
+            None if !self.uncommitted_live_text.is_empty() => Some(Segment {
+                index: self
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.segments_completed)
+                    .unwrap_or(0),
+                audio_pcm_16k: Vec::new(),
+                live_stream_text: self.uncommitted_live_text.clone(),
+            }),
+            None => None,
+        };
+
+        if let Some(segment) = final_segment {
+            self.completed_segments.push(segment.clone());
+            self.revise_segment(&segment)?;
         }
 
         let _ = self.host.set_safety_guard_active(false);
@@ -338,12 +396,13 @@ impl DictationController {
 
         self.live_audio_level = 0.0;
         self.continuous_silence_samples = 0;
-        self.current_segment_live_text.clear();
         self.last_completed_segments = std::mem::take(&mut self.completed_segments);
         if let Some(mut finished) = self.active_session.take() {
             finished.phase = SessionPhase::Idle;
             self.last_completed_session = Some(finished);
         }
+        self.committed_session_text.clear();
+        self.uncommitted_live_text.clear();
         self.trigger_pressed_at_ms = None;
         self.hybrid_latched_toggle = false;
         Ok(())
@@ -361,56 +420,13 @@ impl DictationController {
         self.host.update_capsule(CapsuleState::Hidden);
         self.active_session = None;
         self.completed_segments.clear();
-        self.current_segment_live_text.clear();
         self.live_audio_level = 0.0;
         self.continuous_silence_samples = 0;
         self.auto_stopped_by_long_silence = false;
+        self.committed_session_text.clear();
+        self.uncommitted_live_text.clear();
         self.trigger_pressed_at_ms = None;
         self.hybrid_latched_toggle = false;
-    }
-
-    fn inject_live_delta(&mut self, delta: &str) -> Result<(), ControllerError> {
-        if delta.is_empty() {
-            return Ok(());
-        }
-        if self
-            .active_session
-            .as_ref()
-            .is_some_and(|s| s.safety_guard_tripped)
-        {
-            return Ok(());
-        }
-        let sanitized = sanitize_live_stream_text(delta, self.config.shift_enter_newlines);
-        let pace = Duration::from_millis(self.config.typing_pace_ms);
-        match self
-            .host
-            .inject_text_paced(&sanitized, pace, self.config.shift_enter_newlines)
-        {
-            Ok(injected_chars) => {
-                if let Some(session) = self.active_session.as_mut() {
-                    let injected_slice: String = sanitized.chars().take(injected_chars).collect();
-                    session.injected_buffer.push_str(&injected_slice);
-                }
-                self.current_segment_live_text.push_str(delta);
-                Ok(())
-            }
-            Err(HostError::AbortedBySafetyGuard) => {
-                if let Some(session) = self.active_session.as_mut() {
-                    session.safety_guard_tripped = true;
-                }
-                Ok(())
-            }
-            Err(other) => Err(other.into()),
-        }
-    }
-
-    fn inject_trailing_segment_suffix(&mut self, full_segment_text: &str) -> Result<(), ControllerError> {
-        if let Some(suffix) = full_segment_text.strip_prefix(&self.current_segment_live_text) {
-            if !suffix.is_empty() {
-                self.inject_live_delta(suffix)?;
-            }
-        }
-        Ok(())
     }
 
     fn handle_audio_frame(&mut self, samples: &[f32]) -> Result<(), ControllerError> {
@@ -419,23 +435,76 @@ impl DictationController {
             None => return Ok(()),
         };
 
-        self.live_audio_level = update.audio_level.clamp(0.0, 1.0);
-        self.host.update_capsule(CapsuleState::Listening {
-            audio_level: self.live_audio_level,
-        });
+        let audio_level = if update.audio_level.is_finite() {
+            update.audio_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.live_audio_level = audio_level;
+        self.host
+            .update_capsule(CapsuleState::Listening { audio_level });
 
         let had_speech_activity = !update.live_stream_delta.is_empty()
             || update.completed_segment.is_some()
-            || self.live_audio_level >= SILENCE_AUDIO_LEVEL_THRESHOLD;
+            || audio_level >= SILENCE_AUDIO_LEVEL_THRESHOLD;
 
-        self.inject_live_delta(&update.live_stream_delta)?;
+        let safety_guard_tripped = self
+            .active_session
+            .as_ref()
+            .map(|s| s.safety_guard_tripped)
+            .unwrap_or(true);
+
+        if !safety_guard_tripped && !update.live_stream_delta.is_empty() {
+            let sanitized = sanitize_live_stream_text(
+                &update.live_stream_delta,
+                self.config.shift_enter_newlines,
+            );
+            let pace = Duration::from_millis(self.config.typing_pace_ms);
+            match self
+                .host
+                .inject_text_paced(&sanitized, pace, self.config.shift_enter_newlines)
+            {
+                Ok(injected_chars) => {
+                    let injected_slice: String = sanitized.chars().take(injected_chars).collect();
+                    self.uncommitted_live_text.push_str(&injected_slice);
+                    if let Some(session) = self.active_session.as_mut() {
+                        session.injected_buffer.push_str(&injected_slice);
+                    }
+                }
+                Err(HostError::AbortedBySafetyGuard) => {
+                    if let Some(injected_chars) = self.host.last_aborted_operation_progress() {
+                        if injected_chars > 0 {
+                            let partial: String = sanitized.chars().take(injected_chars).collect();
+                            self.uncommitted_live_text.push_str(&partial);
+                            if let Some(session) = self.active_session.as_mut() {
+                                session.injected_buffer.push_str(&partial);
+                            }
+                        }
+                    }
+                    self.mark_safety_guard_tripped();
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
 
         if let Some(segment) = update.completed_segment {
-            self.inject_trailing_segment_suffix(&segment.live_stream_text)?;
-            self.completed_segments.push(segment);
-            self.current_segment_live_text.clear();
-            if let Some(session) = self.active_session.as_mut() {
-                session.segments_completed += 1;
+            self.completed_segments.push(segment.clone());
+            let guard_tripped = self
+                .active_session
+                .as_ref()
+                .map(|s| s.safety_guard_tripped)
+                .unwrap_or(true);
+            if !guard_tripped {
+                self.host.update_capsule(CapsuleState::Revising);
+                self.revise_segment(&segment)?;
+                if let Some(session) = self.active_session.as_ref() {
+                    if session.phase == SessionPhase::Listening {
+                        self.host
+                            .update_capsule(CapsuleState::Listening { audio_level });
+                    }
+                }
+            } else {
+                self.uncommitted_live_text.clear();
             }
         }
 
@@ -447,7 +516,8 @@ impl DictationController {
                 .saturating_add(samples.len() as u64);
             if let Some(limit_secs) = self.config.long_silence_auto_stop_secs {
                 if limit_secs > 0
-                    && self.continuous_silence_samples >= limit_secs.saturating_mul(PCM_SAMPLE_RATE_HZ)
+                    && self.continuous_silence_samples
+                        >= limit_secs.saturating_mul(PCM_SAMPLE_RATE_HZ)
                 {
                     self.auto_stopped_by_long_silence = true;
                     self.finalize_session(false)?;
@@ -456,6 +526,182 @@ impl DictationController {
         }
 
         Ok(())
+    }
+
+    fn revise_segment(&mut self, segment: &Segment) -> Result<(), ControllerError> {
+        let Some(session) = self.active_session.as_ref() else {
+            return Ok(());
+        };
+        if session.safety_guard_tripped {
+            self.uncommitted_live_text.clear();
+            return Ok(());
+        }
+
+        let segment_text = self.resolve_segment_transcript(segment)?;
+        let combined_transcript =
+            join_session_transcript(&self.committed_session_text, &segment_text);
+
+        if combined_transcript.is_empty() && session.injected_buffer.is_empty() {
+            if let Some(s) = self.active_session.as_mut() {
+                s.segments_completed += 1;
+            }
+            self.uncommitted_live_text.clear();
+            return Ok(());
+        }
+
+        let revision_outcome = self.compute_revision_outcome(&segment_text, &combined_transcript)?;
+        let target_text = match revision_outcome {
+            RevisionOutput::Clear => String::new(),
+            RevisionOutput::Text(revised) => {
+                let vocab_normalized =
+                    normalize_personal_vocabulary(&revised, &self.config.personal_vocabulary);
+                format_revision_text(&vocab_normalized, self.config.shift_enter_newlines)
+            }
+        };
+
+        let applied = self.apply_minimal_diff_to_host(&target_text)?;
+        if applied {
+            self.committed_session_text = target_text;
+            self.uncommitted_live_text.clear();
+            if let Some(s) = self.active_session.as_mut() {
+                s.segments_completed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_segment_transcript(&self, segment: &Segment) -> Result<String, ControllerError> {
+        let draft = if !segment.live_stream_text.is_empty() {
+            segment.live_stream_text.as_str()
+        } else {
+            self.uncommitted_live_text.as_str()
+        };
+
+        if let Some(second_pass) = self.backend.second_pass_asr() {
+            if !segment.audio_pcm_16k.is_empty() {
+                let draft_hint = (!draft.is_empty()).then_some(draft);
+                let recognized = second_pass.transcribe_segment(
+                    &segment.audio_pcm_16k,
+                    &self.config.personal_vocabulary,
+                    draft_hint,
+                )?;
+                return Ok(recognized);
+            }
+        }
+
+        Ok(draft.to_string())
+    }
+
+    fn compute_revision_outcome(
+        &self,
+        segment_text: &str,
+        combined_transcript: &str,
+    ) -> Result<RevisionOutput, ControllerError> {
+        let raw_outcome = if let Some(engine) = self.backend.revision_engine() {
+            match engine.revise(combined_transcript, &self.config.personal_vocabulary)? {
+                RevisionOutput::Clear => RevisionOutput::Clear,
+                RevisionOutput::Text(text) => parse_revision_sentinel(&text),
+            }
+        } else {
+            parse_revision_sentinel(combined_transcript)
+        };
+
+        match raw_outcome {
+            RevisionOutput::Clear => Ok(RevisionOutput::Clear),
+            RevisionOutput::Text(text) => {
+                if is_session_clear_self_correction(segment_text)
+                    || is_session_clear_self_correction(combined_transcript)
+                {
+                    Ok(RevisionOutput::Clear)
+                } else {
+                    Ok(RevisionOutput::Text(text))
+                }
+            }
+        }
+    }
+
+    /// Applies the minimal-diff Backspaces + replacement suffix against the current `InjectedBuffer`.
+    /// Returns `Ok(true)` if fully applied, `Ok(false)` if aborted by the Safety Guard.
+    fn apply_minimal_diff_to_host(&mut self, target: &str) -> Result<bool, ControllerError> {
+        let diff = match self.active_session.as_ref() {
+            Some(session) if !session.safety_guard_tripped => {
+                plan_buffer_diff(&session.injected_buffer, target)
+            }
+            _ => return Ok(false),
+        };
+
+        if diff.is_empty() {
+            return Ok(true);
+        }
+
+        let pace = Duration::from_millis(self.config.typing_pace_ms);
+
+        if diff.backspaces > 0 {
+            match self.host.send_backspaces_paced(diff.backspaces, pace) {
+                Ok(sent) => {
+                    if let Some(session) = self.active_session.as_mut() {
+                        session.injected_buffer.pop_graphemes(sent);
+                    }
+                }
+                Err(HostError::AbortedBySafetyGuard) => {
+                    if let Some(sent) = self.host.last_aborted_operation_progress() {
+                        if sent > 0 {
+                            if let Some(session) = self.active_session.as_mut() {
+                                session.injected_buffer.pop_graphemes(sent);
+                            }
+                        }
+                    }
+                    self.mark_safety_guard_tripped();
+                    return Ok(false);
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+
+        if !diff.replacement_suffix.is_empty() {
+            match self.host.inject_text_paced(
+                &diff.replacement_suffix,
+                pace,
+                self.config.shift_enter_newlines,
+            ) {
+                Ok(injected_chars) => {
+                    if let Some(session) = self.active_session.as_mut() {
+                        let slice: String = diff
+                            .replacement_suffix
+                            .chars()
+                            .take(injected_chars)
+                            .collect();
+                        session.injected_buffer.push_str(&slice);
+                    }
+                }
+                Err(HostError::AbortedBySafetyGuard) => {
+                    if let Some(injected_chars) = self.host.last_aborted_operation_progress() {
+                        if injected_chars > 0 {
+                            if let Some(session) = self.active_session.as_mut() {
+                                let slice: String = diff
+                                    .replacement_suffix
+                                    .chars()
+                                    .take(injected_chars)
+                                    .collect();
+                                session.injected_buffer.push_str(&slice);
+                            }
+                        }
+                    }
+                    self.mark_safety_guard_tripped();
+                    return Ok(false);
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn mark_safety_guard_tripped(&mut self) {
+        if let Some(session) = self.active_session.as_mut() {
+            session.safety_guard_tripped = true;
+        }
+        let _ = self.host.set_safety_guard_active(false);
     }
 }
 
