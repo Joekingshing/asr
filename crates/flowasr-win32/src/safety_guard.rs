@@ -46,7 +46,7 @@ impl SafetyGuardState {
         }
     }
 
-    /// Arms the Safety Guard for a Dictation Session, recording the active foreground window handle
+    /// Arms the Safety Guard for a Dictation Session, capturing the active foreground window handle
     /// and clearing any previous cancellation latch.
     pub fn arm(&self, current_foreground_hwnd: usize) {
         self.active.store(false, Ordering::Release);

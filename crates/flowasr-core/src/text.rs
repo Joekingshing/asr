@@ -197,10 +197,10 @@ pub fn format_revision_text(text: &str, shift_enter_newlines: bool) -> String {
     out
 }
 
-/// Parses a raw **Revision** model response, detecting the `[CLEAR]` sentinel (case-insensitive,
+/// Parses a **Revision** model response, detecting the `[CLEAR]` sentinel (case-insensitive,
 /// ignoring surrounding whitespace and accidental trailing sentence punctuation).
-pub fn parse_revision_sentinel(raw_output: &str) -> RevisionOutput {
-    let trimmed = raw_output.trim();
+pub fn parse_revision_sentinel(revision_response: &str) -> RevisionOutput {
+    let trimmed = revision_response.trim();
     let stripped = trimmed.trim_end_matches(|c: char| {
         matches!(c, '.' | '。' | '!' | '！' | '?' | '？' | ',' | '，' | ' ')
     });
@@ -211,7 +211,7 @@ pub fn parse_revision_sentinel(raw_output: &str) -> RevisionOutput {
     }
 }
 
-fn is_clause_separator(c: char) -> bool {
+fn is_phrase_separator(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
@@ -223,7 +223,7 @@ fn is_trailing_modal_particle(c: char) -> bool {
     matches!(c, '吧' | '啊' | '呀' | '啦')
 }
 
-const ZH_FULL_RETRACTION_PHRASES: &[&str] = &[
+const ZH_SESSION_CLEAR_SELF_CORRECTION_PHRASES: &[&str] = &[
     "算了全删掉不要了",
     "算了全部删掉不要了",
     "算了全都删掉不要了",
@@ -260,7 +260,7 @@ const ZH_FULL_RETRACTION_PHRASES: &[&str] = &[
     "取消整句",
 ];
 
-const EN_FULL_RETRACTION_PHRASES: &[&str] = &[
+const EN_SESSION_CLEAR_SELF_CORRECTION_PHRASES: &[&str] = &[
     "never mind delete everything",
     "delete everything never mind",
     "scratch that delete everything",
@@ -269,24 +269,24 @@ const EN_FULL_RETRACTION_PHRASES: &[&str] = &[
     "scratch all of that",
 ];
 
-/// Deterministic fallback detector for explicit full-session spoken retraction phrases
+/// Deterministic fallback detector for explicit full-session **Self-Correction** clear phrases
 /// (e.g. `"算了全删掉不要了"`, `"全删掉不要了"`, `"整句删掉"`).
 ///
-/// Only triggers when the retraction phrase occupies the trailing clause(s) starting at a clause
-/// boundary or start-of-transcript, avoiding false positives on partial **Self-Correction**
+/// Only triggers when the clear phrase occupies the trailing span starting at a separator boundary
+/// or start-of-transcript, avoiding false positives on partial **Self-Correction**
 /// (e.g. `"哦不要香蕉了"`) or coding prompts (e.g. `"帮我把临时文件全删掉"`).
-pub fn is_full_retraction_transcript(transcript: &str) -> bool {
-    let trimmed = transcript.trim_end_matches(is_clause_separator).trim();
+pub fn is_session_clear_self_correction(transcript: &str) -> bool {
+    let trimmed = transcript.trim_end_matches(is_phrase_separator).trim();
     if trimmed.is_empty() {
         return false;
     }
 
-    // Collect clause-boundary byte indices: start of text plus any position immediately
-    // following a clause separator.
+    // Collect separator-boundary byte indices: start of text plus any position immediately
+    // following a separator.
     let mut boundaries = vec![0usize];
     let mut prev_was_sep = false;
     for (idx, ch) in trimmed.char_indices() {
-        if is_clause_separator(ch) {
+        if is_phrase_separator(ch) {
             prev_was_sep = true;
         } else {
             if prev_was_sep {
@@ -296,21 +296,21 @@ pub fn is_full_retraction_transcript(transcript: &str) -> bool {
         }
     }
 
-    // Check Chinese explicit full-retraction clauses from the tail (up to last 4 clause boundaries
-    // so comma-split phrases like "算了，全删掉，不要了" match as one unit).
+    // Check Chinese explicit session-clear Self-Correction phrases from the tail (up to last 4
+    // separator boundaries so comma-split phrases like "算了，全删掉，不要了" match as one unit).
     let zh_window_start = boundaries.len().saturating_sub(4);
     for &start in &boundaries[zh_window_start..] {
         let compact: String = trimmed[start..]
             .chars()
-            .filter(|c| !is_clause_separator(*c))
+            .filter(|c| !is_phrase_separator(*c))
             .collect();
         let normalized = compact.trim_end_matches(is_trailing_modal_particle);
-        if ZH_FULL_RETRACTION_PHRASES.contains(&normalized) {
+        if ZH_SESSION_CLEAR_SELF_CORRECTION_PHRASES.contains(&normalized) {
             return true;
         }
     }
 
-    // Check English explicit full-retraction clauses starting at punctuation boundaries (or start).
+    // Check English explicit session-clear Self-Correction phrases starting at punctuation boundaries.
     let mut en_boundaries = vec![0usize];
     let mut prev_punct = false;
     for (idx, ch) in trimmed.char_indices() {
@@ -338,7 +338,7 @@ pub fn is_full_retraction_transcript(transcript: &str) -> bool {
             continue;
         }
         let joined = words.join(" ");
-        if EN_FULL_RETRACTION_PHRASES.contains(&joined.as_str()) {
+        if EN_SESSION_CLEAR_SELF_CORRECTION_PHRASES.contains(&joined.as_str()) {
             return true;
         }
     }

@@ -7,7 +7,7 @@ use flowasr_core::domain::{
 use flowasr_core::session::DictationController;
 use flowasr_core::testing::{FakeDesktopHost, FakeInferenceBackend, StaticRevisionEngine};
 use flowasr_core::text::{
-    format_revision_text, is_full_retraction_transcript, normalize_personal_vocabulary,
+    format_revision_text, is_session_clear_self_correction, normalize_personal_vocabulary,
     parse_revision_sentinel,
 };
 use flowasr_core::traits::{InferenceError, RevisionEngine, SecondPassAsr};
@@ -149,7 +149,7 @@ fn single_line_formatter_inlines_spoken_lists_by_default_and_preserves_breaks_fo
 }
 
 #[test]
-fn clear_sentinel_and_full_retraction_fallback_distinguish_full_cancel_from_partial_edits() {
+fn clear_sentinel_and_session_clear_self_correction_distinguish_full_cancel_from_partial_edits() {
     // Model [CLEAR] sentinel detection handles whitespace, casing, and accidental punctuation.
     assert_eq!(parse_revision_sentinel("[CLEAR]"), RevisionOutput::Clear);
     assert_eq!(parse_revision_sentinel("  [clear]。\n"), RevisionOutput::Clear);
@@ -158,7 +158,7 @@ fn clear_sentinel_and_full_retraction_fallback_distinguish_full_cancel_from_part
         RevisionOutput::Text("正常文本。".to_string())
     );
 
-    // Explicit full-retraction phrases trigger deterministic fallback.
+    // Explicit full-session clear Self-Correction phrases trigger deterministic fallback.
     for phrase in [
         "明天下午三点开个会讨论一下架构，算了全删掉不要了",
         "明天下午三点开会，算了，全删掉，不要了！",
@@ -171,12 +171,12 @@ fn clear_sentinel_and_full_retraction_fallback_distinguish_full_cancel_from_part
         "schedule a meeting tomorrow, never mind delete everything.",
     ] {
         assert!(
-            is_full_retraction_transcript(phrase),
-            "expected full-retraction detection for: {phrase}"
+            is_session_clear_self_correction(phrase),
+            "expected session-clear Self-Correction detection for: {phrase}"
         );
     }
 
-    // Partial Self-Correction, item drops, and normal coding prompts MUST NOT trigger full retraction.
+    // Partial Self-Correction, item drops, and normal coding prompts MUST NOT trigger session clear.
     for keep in [
         "把这个按钮改成蓝色，点击弹出一个确认框，不对，改成绿色吧",
         "嗯那个帮我把这个文档发给张三，不不不，发给李四，然后顺便抄送一下王五",
@@ -187,8 +187,8 @@ fn clear_sentinel_and_full_retraction_fallback_distinguish_full_cancel_from_part
         "今天天气不错我们去散步吧",
     ] {
         assert!(
-            !is_full_retraction_transcript(keep),
-            "must NOT false-positive full retraction on: {keep}"
+            !is_session_clear_self_correction(keep),
+            "must NOT false-positive session-clear Self-Correction on: {keep}"
         );
     }
 }
@@ -446,7 +446,7 @@ fn cross_segment_self_correction_rewrites_earlier_segment_and_strips_correction_
 }
 
 #[test]
-fn clear_sentinel_and_fallback_retraction_clear_only_current_session_injected_buffer() {
+fn clear_sentinel_and_fallback_self_correction_clear_only_current_session_injected_buffer() {
     // 1. Model returns "[CLEAR]" sentinel across segments, then user dictates a fresh sentence.
     {
         let config = AppConfig {
@@ -526,7 +526,7 @@ fn clear_sentinel_and_fallback_retraction_clear_only_current_session_injected_bu
         assert_eq!(revision_inputs.lock().unwrap().last().unwrap(), "重新开始");
     }
 
-    // 2. Deterministic full-retraction fallback clears InjectedBuffer even when the model misses [CLEAR].
+    // 2. Deterministic session-clear Self-Correction fallback clears InjectedBuffer even when the model misses [CLEAR].
     {
         let config = AppConfig {
             typing_pace_ms: 0,

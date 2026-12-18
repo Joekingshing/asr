@@ -10,7 +10,7 @@ pub mod traits;
 pub use config::{AppConfig, ConfigError, ModelPathsConfig};
 pub use diff::{plan_buffer_diff, plan_minimal_diff, DiffEdit};
 pub use text::{
-    format_revision_text, is_full_retraction_transcript, join_session_transcript,
+    format_revision_text, is_session_clear_self_correction, join_session_transcript,
     normalize_personal_vocabulary, parse_revision_sentinel,
 };
 pub use domain::{

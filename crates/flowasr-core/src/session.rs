@@ -5,7 +5,7 @@ use crate::domain::{
     RevisionOutput, Segment, SessionPhase, TriggerMode,
 };
 use crate::text::{
-    format_revision_text, is_full_retraction_transcript, join_session_transcript,
+    format_revision_text, is_session_clear_self_correction, join_session_transcript,
     normalize_personal_vocabulary, parse_revision_sentinel,
 };
 use crate::traits::{
@@ -473,8 +473,8 @@ impl DictationController {
         match raw_outcome {
             RevisionOutput::Clear => Ok(RevisionOutput::Clear),
             RevisionOutput::Text(text) => {
-                if is_full_retraction_transcript(segment_text)
-                    || is_full_retraction_transcript(combined_transcript)
+                if is_session_clear_self_correction(segment_text)
+                    || is_session_clear_self_correction(combined_transcript)
                 {
                     Ok(RevisionOutput::Clear)
                 } else {
