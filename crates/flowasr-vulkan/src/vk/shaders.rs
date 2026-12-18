@@ -14,6 +14,33 @@ pub const SILU_MUL_SPV: &[u8] = include_bytes!("../../shaders/spv/silu_mul.spv")
 pub const RESIDUAL_ADD_SPV: &[u8] = include_bytes!("../../shaders/spv/residual_add.spv");
 pub const ARGMAX_SPV: &[u8] = include_bytes!("../../shaders/spv/argmax.spv");
 
+// Qwen3-ASR-0.6B Audio Encoder + Wave32 WMMA GEMM + Fast Decode Matvec shaders (#10)
+pub const AUDIO_IM2COL_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_im2col.spv");
+pub const AUDIO_CONV_TO_TOKENS_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_conv_to_tokens.spv");
+pub const AUDIO_ADD_POS_PACK_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_add_pos_pack.spv");
+pub const AUDIO_LAYERNORM_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_layernorm.spv");
+pub const AUDIO_BIDIR_ATTN_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_bidir_attn.spv");
+pub const AUDIO_GEMM_F16_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_gemm_f16.spv");
+pub const AUDIO_GEMM_Q8_0_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_gemm_q8_0.spv");
+pub const AUDIO_GEMM_Q4K_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_gemm_q4k.spv");
+pub const AUDIO_GEMM_Q6K_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_gemm_q6k.spv");
+pub const AUDIO_MATVEC_Q4K_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_matvec_q4k.spv");
+pub const AUDIO_MATVEC_Q4K_SWIGLU_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_matvec_q4k_swiglu.spv");
+pub const AUDIO_MATVEC_Q6K_SPV: &[u8] = include_bytes!("../../shaders/spv/audio_matvec_q6k.spv");
+pub const AUDIO_LM_HEAD_Q4K_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_lm_head_q4k.spv");
+pub const AUDIO_ARGMAX_REDUCE_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_argmax_reduce.spv");
+pub const AUDIO_RES_RMS_NORM_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_res_rms_norm.spv");
+pub const AUDIO_QK_NORM_ROPE_KV_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_qk_norm_rope_kv.spv");
+pub const AUDIO_GQA_ATTN_DECODE_SPV: &[u8] =
+    include_bytes!("../../shaders/spv/audio_gqa_attn_decode.spv");
+
 /// Converts a little-endian SPIR-V byte slice into aligned `u32` words for `vkCreateShaderModule`.
 pub fn spirv_bytes_to_words(bytes: &[u8]) -> Vec<u32> {
     assert!(

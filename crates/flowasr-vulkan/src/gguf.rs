@@ -194,6 +194,32 @@ impl Qwen3HyperParams {
     }
 }
 
+/// Hyperparameters parsed from a `Qwen3-ASR` single-file GGUF (`general.architecture = "qwen3asr"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen3AsrHyperParams {
+    pub sample_rate: usize,
+    pub n_mels: usize,
+    pub n_fft: usize,
+    pub win_length: usize,
+    pub hop_length: usize,
+    pub audio_layers: usize,
+    pub audio_d_model: usize,
+    pub audio_heads: usize,
+    pub audio_head_dim: usize,
+    pub audio_ff_dim: usize,
+    pub audio_conv_channels: usize,
+    pub audio_proj_dim: usize,
+    pub audio_max_source_pos: usize,
+    pub n_window: usize,
+    pub n_window_infer: usize,
+    pub audio_start_token_id: u32,
+    pub audio_end_token_id: u32,
+    pub audio_pad_token_id: u32,
+    pub eos_token_id: u32,
+    pub pad_token_id: u32,
+    pub llm: Qwen3HyperParams,
+}
+
 enum GgufSource {
     File(PathBuf),
     Memory(Vec<u8>),
@@ -411,6 +437,136 @@ impl GgufFile {
         })
     }
 
+    /// Parses hyperparameters for a `Qwen3-ASR` GGUF (`general.architecture = "qwen3asr"`).
+    pub fn qwen3_asr_hyperparams(&self) -> Result<Qwen3AsrHyperParams> {
+        let arch = self
+            .metadata("general.architecture")
+            .and_then(GgufValue::as_str)
+            .ok_or_else(|| VulkanEngineError::Gguf("missing general.architecture".into()))?;
+        if arch != "qwen3asr" {
+            return Err(VulkanEngineError::Gguf(format!(
+                "expected general.architecture = 'qwen3asr', got '{arch}'"
+            )));
+        }
+
+        let get_u = |key: &str, default: usize| -> usize {
+            self.metadata(key)
+                .and_then(GgufValue::as_u64)
+                .map_or(default, |v| v as usize)
+        };
+        let req_u = |key: &str| -> Result<usize> {
+            self.metadata(key)
+                .and_then(GgufValue::as_u64)
+                .map(|v| v as usize)
+                .ok_or_else(|| VulkanEngineError::Gguf(format!("missing metadata key '{key}'")))
+        };
+
+        let audio_d_model = req_u("qwen3asr.audio.d_model")?;
+        let audio_heads = req_u("qwen3asr.audio.n_heads")?;
+        let audio_head_dim = get_u("qwen3asr.audio.head_dim", audio_d_model / audio_heads);
+
+        let llm_d_model = req_u("qwen3asr.llm.d_model")?;
+        let llm_heads = req_u("qwen3asr.llm.n_heads")?;
+        let llm_head_dim = get_u("qwen3asr.llm.head_dim", llm_d_model / llm_heads);
+        let eos_token_id = self
+            .metadata("qwen3asr.eos_token_id")
+            .or_else(|| self.metadata("tokenizer.ggml.eos_token_id"))
+            .and_then(GgufValue::as_u32)
+            .unwrap_or(151_645);
+        let pad_token_id = self
+            .metadata("qwen3asr.pad_token_id")
+            .and_then(GgufValue::as_u32)
+            .unwrap_or(151_643);
+        let vocab_size = match self.metadata("qwen3asr.llm.vocab_size").and_then(GgufValue::as_u64)
+        {
+            Some(v) => v as usize,
+            None => match self.metadata("tokenizer.ggml.tokens") {
+                Some(GgufValue::Array(arr)) => arr.len(),
+                _ => {
+                    return Err(VulkanEngineError::Gguf(
+                        "cannot determine vocab_size from qwen3asr GGUF".into(),
+                    ))
+                }
+            },
+        };
+
+        let llm = Qwen3HyperParams {
+            architecture: "qwen3asr".to_string(),
+            block_count: req_u("qwen3asr.llm.n_layers")?,
+            context_length: get_u("qwen3asr.llm.max_pos", 65_536),
+            embedding_length: llm_d_model,
+            feed_forward_length: req_u("qwen3asr.llm.ff_dim")?,
+            head_count: llm_heads,
+            head_count_kv: req_u("qwen3asr.llm.n_kv_heads")?,
+            head_dim: llm_head_dim,
+            rope_freq_base: self
+                .metadata("qwen3asr.llm.rope_theta")
+                .and_then(GgufValue::as_f32)
+                .unwrap_or(1_000_000.0),
+            rms_norm_eps: self
+                .metadata("qwen3asr.llm.rms_norm_eps")
+                .and_then(GgufValue::as_f32)
+                .unwrap_or(1e-6),
+            vocab_size,
+            eos_token_id,
+            bos_token_id: None,
+            add_bos_token: false,
+            tied_lm_head: self.tensor_info("output.weight").is_none(),
+        };
+
+        Ok(Qwen3AsrHyperParams {
+            sample_rate: get_u("qwen3asr.sample_rate", 16_000),
+            n_mels: get_u("qwen3asr.n_mels", 128),
+            n_fft: get_u("qwen3asr.n_fft", 400),
+            win_length: get_u("qwen3asr.win_length", 400),
+            hop_length: get_u("qwen3asr.hop_length", 160),
+            audio_layers: req_u("qwen3asr.audio.n_layers")?,
+            audio_d_model,
+            audio_heads,
+            audio_head_dim,
+            audio_ff_dim: req_u("qwen3asr.audio.ff_dim")?,
+            audio_conv_channels: get_u("qwen3asr.audio.conv_channels", 480),
+            audio_proj_dim: get_u("qwen3asr.audio.proj_dim", llm_d_model),
+            audio_max_source_pos: get_u("qwen3asr.audio.max_source_pos", 1500),
+            n_window: get_u("qwen3asr.n_window", 50),
+            n_window_infer: get_u("qwen3asr.n_window_infer", 800),
+            audio_start_token_id: self
+                .metadata("qwen3asr.audio_start_token_id")
+                .and_then(GgufValue::as_u32)
+                .unwrap_or(151_669),
+            audio_end_token_id: self
+                .metadata("qwen3asr.audio_end_token_id")
+                .and_then(GgufValue::as_u32)
+                .unwrap_or(151_670),
+            audio_pad_token_id: self
+                .metadata("qwen3asr.audio_pad_token_id")
+                .and_then(GgufValue::as_u32)
+                .unwrap_or(151_676),
+            eos_token_id,
+            pad_token_id,
+            llm,
+        })
+    }
+
+    /// Reads an `F32` tensor into a `Vec<f32>`.
+    pub fn read_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| VulkanEngineError::Gguf(format!("tensor not found: '{name}'")))?;
+        if info.ggml_type != GgmlType::F32 {
+            return Err(VulkanEngineError::Gguf(format!(
+                "expected F32 tensor for '{name}', got {:?}",
+                info.ggml_type
+            )));
+        }
+        let bytes = self.read_tensor_bytes(name)?;
+        let mut out = Vec::with_capacity(bytes.len() / 4);
+        for chunk in bytes.chunks_exact(4) {
+            out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        Ok(out)
+    }
+
     pub fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>> {
         let info = self
             .tensor_info(name)
@@ -589,6 +745,45 @@ pub fn dequantize_q6_k(bytes: &[u8], out: &mut [f32]) -> Result<()> {
         let block: &[u8; 210] = block_slice.try_into().unwrap();
         let dst: &mut [f32; 256] = out_slice.try_into().unwrap();
         dequantize_q6_k_block(block, dst);
+    }
+    Ok(())
+}
+
+/// Dequantizes a single GGML `Q8_0` block (34 bytes: f16 scale + 32 i8 quants -> 32 f32 elements).
+pub fn dequantize_q8_0_block(block: &[u8; 34], out: &mut [f32; 32]) {
+    let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+    for i in 0..32 {
+        out[i] = d * f32::from(block[2 + i] as i8);
+    }
+}
+
+pub fn dequantize_q8_0(bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    if !bytes.len().is_multiple_of(34) || out.len() != (bytes.len() / 34) * 32 {
+        return Err(VulkanEngineError::Gguf(format!(
+            "invalid Q8_0 buffer lengths: bytes={}, out={}",
+            bytes.len(),
+            out.len()
+        )));
+    }
+    for (block_slice, out_slice) in bytes.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+        let block: &[u8; 34] = block_slice.try_into().unwrap();
+        let dst: &mut [f32; 32] = out_slice.try_into().unwrap();
+        dequantize_q8_0_block(block, dst);
+    }
+    Ok(())
+}
+
+/// Dequantizes packed IEEE-754 `F16` bytes into `f32` elements.
+pub fn dequantize_f16(bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    if !bytes.len().is_multiple_of(2) || out.len() != bytes.len() / 2 {
+        return Err(VulkanEngineError::Gguf(format!(
+            "invalid F16 buffer lengths: bytes={}, out={}",
+            bytes.len(),
+            out.len()
+        )));
+    }
+    for (pair, dst) in bytes.chunks_exact(2).zip(out.iter_mut()) {
+        *dst = f16::from_le_bytes([pair[0], pair[1]]).to_f32();
     }
     Ok(())
 }

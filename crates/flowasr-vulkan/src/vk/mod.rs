@@ -26,6 +26,7 @@ pub struct GpuDeviceInfo {
     pub subgroup_size: u32,
     pub queue_family_index: u32,
     pub dedicated_compute_queue: bool,
+    pub cooperative_matrix_supported: bool,
 }
 
 pub struct ComputePipeline {
@@ -267,9 +268,23 @@ impl VulkanContext {
 
         let mut supported_vk11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported_vk12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut supported_vk13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut supported_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+
+        let exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .unwrap_or_default();
+        let has_coop_ext = exts.iter().any(|ext| {
+            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+            name == ash::khr::cooperative_matrix::NAME
+        });
+
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut supported_vk11)
-            .push_next(&mut supported_vk12);
+            .push_next(&mut supported_vk12)
+            .push_next(&mut supported_vk13);
+        if has_coop_ext {
+            features2 = features2.push_next(&mut supported_coop);
+        }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
 
         if supported_vk11.storage_buffer16_bit_access == vk::FALSE {
@@ -279,24 +294,42 @@ impl VulkanContext {
             ));
         }
 
+        let enable_subgroup_ctrl = supported_vk13.subgroup_size_control == vk::TRUE;
+        let cooperative_matrix_supported =
+            has_coop_ext && supported_coop.cooperative_matrix == vk::TRUE && enable_subgroup_ctrl;
+
         let mut enable_vk11 =
             vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut enable_vk12 = vk::PhysicalDeviceVulkan12Features::default()
             .storage_buffer8_bit_access(supported_vk12.storage_buffer8_bit_access == vk::TRUE)
             .shader_float16(supported_vk12.shader_float16 == vk::TRUE)
             .shader_int8(supported_vk12.shader_int8 == vk::TRUE);
+        let mut enable_vk13 = vk::PhysicalDeviceVulkan13Features::default()
+            .subgroup_size_control(enable_subgroup_ctrl)
+            .compute_full_subgroups(supported_vk13.compute_full_subgroups == vk::TRUE);
+        let mut enable_coop =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
 
         let queue_priorities = [1.0f32];
         let queue_create_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
             .queue_priorities(&queue_priorities)];
 
-        let enabled_extensions = [ash::khr::push_descriptor::NAME.as_ptr()];
-        let device_create_info = vk::DeviceCreateInfo::default()
+        let mut enabled_extensions = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+        if cooperative_matrix_supported {
+            enabled_extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+        }
+        let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_info)
             .enabled_extension_names(&enabled_extensions)
             .push_next(&mut enable_vk11)
             .push_next(&mut enable_vk12);
+        if enable_subgroup_ctrl {
+            device_create_info = device_create_info.push_next(&mut enable_vk13);
+        }
+        if cooperative_matrix_supported {
+            device_create_info = device_create_info.push_next(&mut enable_coop);
+        }
 
         let device =
             unsafe { instance.create_device(physical_device, &device_create_info, None) }
@@ -355,6 +388,7 @@ impl VulkanContext {
             subgroup_size: subgroup_props.subgroup_size,
             queue_family_index,
             dedicated_compute_queue,
+            cooperative_matrix_supported,
         };
 
         Ok(Arc::new(Self {
@@ -518,6 +552,33 @@ impl VulkanContext {
         binding_count: u32,
         push_constant_size: u32,
     ) -> Result<ComputePipeline> {
+        self.create_compute_pipeline_with_subgroup(spv_bytes, binding_count, push_constant_size, None)
+    }
+
+    /// Creates a compute pipeline pinned to Wave32 (`requiredSubgroupSize = 32` +
+    /// `REQUIRE_FULL_SUBGROUPS`), required on AMD RDNA 3 (`gfx1103`) for `VK_KHR_cooperative_matrix`
+    /// and Wave32-specialized decode shaders.
+    pub fn create_compute_pipeline_wave32(
+        self: &Arc<Self>,
+        spv_bytes: &[u8],
+        binding_count: u32,
+        push_constant_size: u32,
+    ) -> Result<ComputePipeline> {
+        self.create_compute_pipeline_with_subgroup(
+            spv_bytes,
+            binding_count,
+            push_constant_size,
+            Some(32),
+        )
+    }
+
+    fn create_compute_pipeline_with_subgroup(
+        self: &Arc<Self>,
+        spv_bytes: &[u8],
+        binding_count: u32,
+        push_constant_size: u32,
+        required_subgroup_size: Option<u32>,
+    ) -> Result<ComputePipeline> {
         let words = spirv_bytes_to_words(spv_bytes);
         let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
         let shader_module = unsafe { self.device.create_shader_module(&module_info, None) }
@@ -570,10 +631,17 @@ impl VulkanContext {
         )?;
 
         let entry_name = CString::new("main").unwrap();
-        let stage_info = vk::PipelineShaderStageCreateInfo::default()
+        let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(required_subgroup_size.unwrap_or(32));
+        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader_module)
             .name(&entry_name);
+        if required_subgroup_size.is_some() {
+            stage_info = stage_info
+                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                .push_next(&mut req_sg_info);
+        }
         let pipe_info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage_info)
             .layout(layout)];

@@ -1,0 +1,51 @@
+#version 450
+
+// Stage-2 parallel argmax reduction over partial (val, idx) emitted by audio_lm_head_q4k.
+// Scans only ~2,374 entries in 1 workgroup of 256 threads (< 0.01 ms).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InVals { float in_vals[]; };
+layout(set = 0, binding = 1) readonly buffer InIdxs { uint in_idxs[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { uint out_token[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e+38;
+    uint  best_i = 0u;
+
+    for (uint i = tid; i < pc.count; i += 256u) {
+        float v = in_vals[i];
+        uint  idx = in_idxs[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float vo = s_val[tid + stride];
+            uint  io = s_idx[tid + stride];
+            if (vo > s_val[tid] || (vo == s_val[tid] && io < s_idx[tid])) {
+                s_val[tid] = vo;
+                s_idx[tid] = io;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        out_token[0] = s_idx[0];
+    }
+}
