@@ -2,19 +2,21 @@
 //! Radeon 780M Vulkan `Qwen3-ASR-0.6B` (Stage 2), and Radeon 780M Vulkan `Qwen3-1.7B` (Stage 3)
 //! behind `flowasr-core`'s `InferenceBackend` seam.
 
+use crate::qwen3_chunk_stream::{Qwen3ChunkStreamingAsr, VulkanVariantChunkRunner};
 use flowasr_asr_stream::{StreamingZipformerFactory, VadConfig};
 use flowasr_core::config::{AppConfig, ModelPathsConfig};
-use flowasr_core::domain::MemoryMode;
+use flowasr_core::domain::{MemoryMode, PersonalVocabulary, StreamingMode};
 use flowasr_core::traits::{
     GpuLifecycle, InferenceBackend, InferenceError, RevisionEngine, SecondPassAsr, StreamingAsr,
     StreamingAsrFactory,
 };
 use flowasr_vulkan::{
-    AsrConfig, EngineConfig, GpuPipelineTelemetry, VulkanGpuBackend, VulkanGpuConfig,
+    AsrConfig, AsrModelVariant, EngineConfig, GpuPipelineTelemetry, Qwen3ChunkStreamConfig,
+    VulkanGpuBackend, VulkanGpuConfig,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Resolves a configured model path cleanly:
 /// - Absolute paths are kept verbatim.
@@ -133,8 +135,11 @@ impl StreamingAsrFactory for ManagedStreamingZipformer {
 /// surfacing clear, actionable notifications pointing to `config.toml`.
 pub struct LocalPipelineBackend {
     resolved_paths: ModelPathsConfig,
+    vad_config: VadConfig,
+    qwen3_chunk_size_ms: u64,
+    qwen3_chunk_stream_config: Qwen3ChunkStreamConfig,
     streaming: ManagedStreamingZipformer,
-    gpu: VulkanGpuBackend,
+    gpu: Arc<VulkanGpuBackend>,
     startup_warnings: Vec<String>,
 }
 
@@ -146,11 +151,14 @@ impl LocalPipelineBackend {
             resolve_model_path(&config.models.streaming_zipformer_dir, config_path);
         let second_pass_asr_model =
             resolve_model_path(&config.models.second_pass_asr_model, config_path);
+        let second_pass_asr_1_7b_model =
+            resolve_model_path(&config.models.second_pass_asr_1_7b_model, config_path);
         let revision_model = resolve_model_path(&config.models.revision_model, config_path);
 
         let resolved_paths = ModelPathsConfig {
             streaming_zipformer_dir: streaming_zipformer_dir.clone(),
             second_pass_asr_model: second_pass_asr_model.clone(),
+            second_pass_asr_1_7b_model: second_pass_asr_1_7b_model.clone(),
             revision_model: revision_model.clone(),
         };
 
@@ -161,7 +169,8 @@ impl LocalPipelineBackend {
         };
 
         let mut startup_warnings = Vec::new();
-        let streaming = ManagedStreamingZipformer::new(streaming_zipformer_dir.clone(), vad_config);
+        let streaming =
+            ManagedStreamingZipformer::new(streaming_zipformer_dir.clone(), vad_config.clone());
 
         if config.memory_mode == MemoryMode::FullUnload {
             if !streaming_zipformer_dir.is_dir() {
@@ -186,6 +195,10 @@ impl LocalPipelineBackend {
             None
         };
 
+        let asr_1_7b_path_opt = second_pass_asr_1_7b_model
+            .is_file()
+            .then_some(second_pass_asr_1_7b_model);
+
         let revision_path_opt = if revision_model.is_file() {
             Some(revision_model)
         } else {
@@ -196,8 +209,9 @@ impl LocalPipelineBackend {
             None
         };
 
-        let gpu = VulkanGpuBackend::new(VulkanGpuConfig {
+        let gpu = Arc::new(VulkanGpuBackend::new(VulkanGpuConfig {
             second_pass_asr_model: asr_path_opt,
+            second_pass_asr_1_7b_model: asr_1_7b_path_opt,
             revision_model: revision_path_opt,
             initial_vocab: config.personal_vocabulary.clone(),
             shift_enter_newlines: config.shift_enter_newlines,
@@ -206,10 +220,16 @@ impl LocalPipelineBackend {
                 shift_enter_newlines: config.shift_enter_newlines,
                 ..EngineConfig::default()
             },
-        });
+        }));
 
         Self {
             resolved_paths,
+            vad_config,
+            qwen3_chunk_size_ms: config.qwen3_chunk_size_ms,
+            qwen3_chunk_stream_config: Qwen3ChunkStreamConfig {
+                unfixed_chunk_num: config.qwen3_unfixed_chunk_num,
+                unfixed_token_num: config.qwen3_unfixed_token_num,
+            },
             streaming,
             gpu,
             startup_warnings,
@@ -232,20 +252,88 @@ impl InferenceBackend for LocalPipelineBackend {
         &self.streaming
     }
 
+    fn create_streaming_asr(
+        &self,
+        mode: StreamingMode,
+        vocab: &PersonalVocabulary,
+    ) -> Result<Box<dyn StreamingAsr>, InferenceError> {
+        match mode {
+            StreamingMode::RealtimeZipformer => self.streaming.create_stream(),
+            StreamingMode::Qwen3Chunk => {
+                if !self.resolved_paths.second_pass_asr_model.is_file() {
+                    return Err(InferenceError::ModelMissing(format!(
+                        "Qwen3-ASR-0.6B model not found at {}",
+                        self.resolved_paths.second_pass_asr_model.display()
+                    )));
+                }
+                let runner = Arc::new(VulkanVariantChunkRunner::new(
+                    Arc::clone(&self.gpu),
+                    AsrModelVariant::Qwen3Asr0_6B,
+                ));
+                Ok(Box::new(Qwen3ChunkStreamingAsr::new(
+                    runner,
+                    self.vad_config.clone(),
+                    vocab.clone(),
+                    self.qwen3_chunk_size_ms,
+                    self.qwen3_chunk_stream_config,
+                )))
+            }
+            StreamingMode::Qwen3Chunk1_7B => {
+                if !self.resolved_paths.second_pass_asr_1_7b_model.is_file() {
+                    return Err(InferenceError::ModelMissing(format!(
+                        "Qwen3-ASR-1.7B model not found at {}",
+                        self.resolved_paths.second_pass_asr_1_7b_model.display()
+                    )));
+                }
+                let runner = Arc::new(VulkanVariantChunkRunner::new(
+                    Arc::clone(&self.gpu),
+                    AsrModelVariant::Qwen3Asr1_7B,
+                ));
+                Ok(Box::new(Qwen3ChunkStreamingAsr::new(
+                    runner,
+                    self.vad_config.clone(),
+                    vocab.clone(),
+                    self.qwen3_chunk_size_ms,
+                    self.qwen3_chunk_stream_config,
+                )))
+            }
+        }
+    }
+
+    fn preload_asr_for_mode(&self, mode: StreamingMode) -> Result<(), InferenceError> {
+        match mode {
+            StreamingMode::RealtimeZipformer => Ok(()),
+            StreamingMode::Qwen3Chunk => self
+                .gpu
+                .ensure_asr_variant_loaded(AsrModelVariant::Qwen3Asr0_6B),
+            StreamingMode::Qwen3Chunk1_7B => self
+                .gpu
+                .ensure_asr_variant_loaded(AsrModelVariant::Qwen3Asr1_7B),
+        }
+    }
+
+    fn ensure_revision_ready(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
+        self.gpu.ensure_revision_loaded(vocab, shift_enter_newlines)
+    }
+
     fn second_pass_asr(&self) -> Option<&dyn SecondPassAsr> {
         self.gpu
             .has_second_pass_asr()
-            .then_some(&self.gpu as &dyn SecondPassAsr)
+            .then_some(self.gpu.as_ref() as &dyn SecondPassAsr)
     }
 
     fn revision_engine(&self) -> Option<&dyn RevisionEngine> {
         self.gpu
             .has_revision_engine()
-            .then_some(&self.gpu as &dyn RevisionEngine)
+            .then_some(self.gpu.as_ref() as &dyn RevisionEngine)
     }
 
     fn gpu_lifecycle(&self) -> &dyn GpuLifecycle {
-        &self.gpu
+        self.gpu.as_ref()
     }
 
     fn unload_streaming_asr(&self) -> Result<(), InferenceError> {

@@ -1,4 +1,4 @@
-use crate::domain::{MemoryMode, PersonalVocabulary, TriggerHotkey, TriggerMode};
+use crate::domain::{MemoryMode, PersonalVocabulary, StreamingMode, TriggerHotkey, TriggerMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,9 @@ pub const DEFAULT_TYPING_PACE_MS: u64 = 6;
 pub const DEFAULT_HYBRID_HOLD_THRESHOLD_MS: u64 = 300;
 pub const DEFAULT_PAUSE_SILENCE_MS: u64 = 800;
 pub const DEFAULT_GPU_IDLE_UNLOAD_SECS: u64 = 300;
+pub const DEFAULT_QWEN3_CHUNK_SIZE_MS: u64 = 1500;
+pub const DEFAULT_QWEN3_UNFIXED_CHUNK_NUM: usize = 2;
+pub const DEFAULT_QWEN3_UNFIXED_TOKEN_NUM: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -39,6 +42,7 @@ pub struct ModelPathsConfig {
     #[serde(alias = "streaming_asr_dir")]
     pub streaming_zipformer_dir: PathBuf,
     pub second_pass_asr_model: PathBuf,
+    pub second_pass_asr_1_7b_model: PathBuf,
     pub revision_model: PathBuf,
 }
 
@@ -47,6 +51,7 @@ impl Default for ModelPathsConfig {
         Self {
             streaming_zipformer_dir: PathBuf::from("models/streaming-zipformer-bilingual-zh-en"),
             second_pass_asr_model: PathBuf::from("models/qwen3-asr-0.6b-q4_k.gguf"),
+            second_pass_asr_1_7b_model: PathBuf::from("models/qwen3-asr-1.7b-q4_k.gguf"),
             revision_model: PathBuf::from("models/Qwen3-1.7B-Q4_K_M.gguf"),
         }
     }
@@ -76,6 +81,16 @@ pub struct AppConfig {
     /// Idle duration (seconds) before unloading GPU models from VRAM (default 300 s = 5 min).
     #[serde(alias = "idle_unload_secs")]
     pub gpu_idle_unload_secs: u64,
+    /// Live-streaming recognition mode: `realtime`, `qwen3-chunk` (0.6B), or `qwen3-chunk-1.7b` (1.7B).
+    pub streaming_mode: StreamingMode,
+    /// Whether Stage-3 post-speech Revision (`Qwen3-1.7B` Self-Correction) runs after each Segment.
+    pub enable_revision: bool,
+    /// Audio step duration (ms) between chunk-streaming updates in `qwen3-chunk*` modes (default: 1500 ms).
+    pub qwen3_chunk_size_ms: u64,
+    /// Initial chunks decoded without prefix locking in `qwen3-chunk` mode (official default: 2).
+    pub qwen3_unfixed_chunk_num: usize,
+    /// Trailing tokens rolled back on each subsequent chunk in `qwen3-chunk` mode (official default: 5).
+    pub qwen3_unfixed_token_num: usize,
     /// User-maintained domain terms and proper nouns for recognition and Revision casing.
     pub personal_vocabulary: PersonalVocabulary,
     /// Local filesystem paths for offline ASR and Revision models.
@@ -94,6 +109,11 @@ impl Default for AppConfig {
             long_silence_auto_stop_secs: None,
             memory_mode: MemoryMode::TieredIdleUnload,
             gpu_idle_unload_secs: DEFAULT_GPU_IDLE_UNLOAD_SECS,
+            streaming_mode: StreamingMode::RealtimeZipformer,
+            enable_revision: true,
+            qwen3_chunk_size_ms: DEFAULT_QWEN3_CHUNK_SIZE_MS,
+            qwen3_unfixed_chunk_num: DEFAULT_QWEN3_UNFIXED_CHUNK_NUM,
+            qwen3_unfixed_token_num: DEFAULT_QWEN3_UNFIXED_TOKEN_NUM,
             personal_vocabulary: PersonalVocabulary::default(),
             models: ModelPathsConfig::default(),
         }
@@ -141,6 +161,21 @@ memory_mode = "tiered-idle-unload"
 # Idle duration (seconds) before unloading models according to memory_mode (alias: idle_unload_secs; default: 300 = 5 minutes).
 gpu_idle_unload_secs = 300
 
+# Live-streaming recognition mode (also switchable live from the System Tray menu):
+#   "realtime"         (default) - Stage-1 Streaming Zipformer + Stage-2 Qwen3-ASR 0.6B.
+#   "qwen3-chunk"                - Prototype native Qwen3-ASR-0.6B chunk streaming with prefix rollback.
+#   "qwen3-chunk-1.7b"           - Prototype native Qwen3-ASR-1.7B chunk streaming with prefix rollback.
+streaming_mode = "realtime"
+
+# Enable Stage-3 post-speech Revision (Qwen3-1.7B spoken Self-Correction & punctuation).
+# Switchable anytime from the System Tray menu in all streaming modes.
+enable_revision = true
+
+# Chunk-streaming parameters for streaming_mode = "qwen3-chunk" / "qwen3-chunk-1.7b":
+qwen3_chunk_size_ms = 1500
+qwen3_unfixed_chunk_num = 2
+qwen3_unfixed_token_num = 5
+
 # Personal Vocabulary: domain terms and proper nouns preserved with exact spelling and casing.
 personal_vocabulary = [
     "Antigravity",
@@ -158,6 +193,8 @@ personal_vocabulary = [
 streaming_zipformer_dir = "models/streaming-zipformer-bilingual-zh-en"
 # Stage-2 Radeon 780M Vulkan GPU Qwen3-ASR-0.6B GGUF model:
 second_pass_asr_model = "models/qwen3-asr-0.6b-q4_k.gguf"
+# Optional prototype Radeon 780M Vulkan GPU Qwen3-ASR-1.7B GGUF model:
+second_pass_asr_1_7b_model = "models/qwen3-asr-1.7b-q4_k.gguf"
 # Stage-3 Radeon 780M Vulkan GPU Qwen3-1.7B GGUF Revision model:
 revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
 "#
@@ -217,6 +254,67 @@ revision_model = "models/Qwen3-1.7B-Q4_K_M.gguf"
         let updated = update_top_level_toml_string(&existing, "trigger_hotkey", &hotkey.to_string());
 
         // Validate that the updated file parses cleanly before overwriting disk.
+        let _: Self = toml::from_str(&updated).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+
+        fs::write(path, updated).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Updates `streaming_mode` in `config.toml` at `path`, preserving existing comments,
+    /// formatting, and all other fields.
+    pub fn persist_streaming_mode(
+        path: &Path,
+        mode: StreamingMode,
+    ) -> Result<(), ConfigError> {
+        ensure_parent_dir(path)?;
+
+        let existing = if path.exists() {
+            fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?
+        } else {
+            Self::default_commented_toml().to_string()
+        };
+
+        let updated = update_top_level_toml_string(&existing, "streaming_mode", mode.as_config_str());
+
+        let _: Self = toml::from_str(&updated).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+
+        fs::write(path, updated).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Updates `enable_revision` in `config.toml` at `path`, preserving existing comments,
+    /// formatting, and all other fields.
+    pub fn persist_enable_revision(path: &Path, enabled: bool) -> Result<(), ConfigError> {
+        ensure_parent_dir(path)?;
+
+        let existing = if path.exists() {
+            fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?
+        } else {
+            Self::default_commented_toml().to_string()
+        };
+
+        let updated = update_top_level_toml_raw(
+            &existing,
+            "enable_revision",
+            if enabled { "true" } else { "false" },
+        );
+
         let _: Self = toml::from_str(&updated).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source: Box::new(source),
@@ -315,8 +413,12 @@ fn extract_inline_comment(value_and_comment: &str) -> &str {
 }
 
 fn update_top_level_toml_string(content: &str, key: &str, new_value: &str) -> String {
-    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let formatted_value = format!("\"{}\"", escape_toml_basic_string(new_value));
+    update_top_level_toml_raw(content, key, &formatted_value)
+}
+
+fn update_top_level_toml_raw(content: &str, key: &str, formatted_value: &str) -> String {
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
 
     let mut out = String::with_capacity(content.len() + formatted_value.len() + 32);
     let mut replaced = false;

@@ -71,6 +71,75 @@ pub struct AsrTimings {
     pub decode_tok_per_sec: f64,
 }
 
+/// Configuration for native `Qwen3-ASR-0.6B` chunk-based streaming with prefix rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen3ChunkStreamConfig {
+    /// Initial chunks decoded without prefix locking (official Qwen3-ASR default: `2`).
+    pub unfixed_chunk_num: usize,
+    /// Trailing tokens rolled back on subsequent chunks for boundary self-correction (default: `5`).
+    pub unfixed_token_num: usize,
+}
+
+impl Default for Qwen3ChunkStreamConfig {
+    fn default() -> Self {
+        Self {
+            unfixed_chunk_num: 2,
+            unfixed_token_num: 5,
+        }
+    }
+}
+
+/// Per-Segment state for official `Qwen3-ASR` chunk-based streaming with prefix rollback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Qwen3ChunkStreamState {
+    pub chunk_id: usize,
+    pub language: String,
+    pub text_tokens: Vec<u32>,
+    pub text: String,
+}
+
+impl Qwen3ChunkStreamState {
+    pub fn reset(&mut self) {
+        self.chunk_id = 0;
+        self.language.clear();
+        self.text_tokens.clear();
+        self.text.clear();
+    }
+}
+
+/// Computes the `(forced_language, locked_prefix_tokens, rolled_back_tail_tokens)` for the next
+/// `Qwen3-ASR` chunk-streaming decode pass:
+/// - For `state.chunk_id < cfg.unfixed_chunk_num`, decodes cold-start with no locked prefix.
+/// - Once `state.chunk_id >= cfg.unfixed_chunk_num` and a language is known, drops the last
+///   `cfg.unfixed_token_num` text tokens so the decoder can smoothly revise trailing words while
+///   prefilling the locked prefix in a single GPU batch.
+pub fn compute_rollback_prefix<'a>(
+    state: &'a Qwen3ChunkStreamState,
+    cfg: Qwen3ChunkStreamConfig,
+    forced_language: Option<&'a str>,
+) -> (Option<&'a str>, &'a [u32], &'a [u32]) {
+    let explicit_lang = forced_language.map(str::trim).filter(|s| !s.is_empty());
+    if state.chunk_id < cfg.unfixed_chunk_num {
+        return (explicit_lang, &[], &[]);
+    }
+
+    let effective_lang = explicit_lang.or_else(|| {
+        let trimmed = state.language.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    let Some(lang) = effective_lang else {
+        return (None, &[], &[]);
+    };
+
+    let keep_len = state
+        .text_tokens
+        .len()
+        .saturating_sub(cfg.unfixed_token_num);
+    let prefix = &state.text_tokens[..keep_len];
+    let tail = &state.text_tokens[keep_len..];
+    (Some(lang), prefix, tail)
+}
+
 /// Output of a single `Qwen3-ASR-0.6B` second-pass Segment recognition.
 #[derive(Debug, Clone)]
 pub struct AsrTranscription {
@@ -171,9 +240,29 @@ pub fn build_asr_prompt_tokens(
     force_language: Option<&str>,
     special: AsrSpecialTokenIds,
 ) -> Result<(Vec<u32>, usize)> {
+    build_asr_prompt_tokens_with_prefix(
+        tokenizer,
+        n_audio_frames,
+        vocab,
+        force_language,
+        &[],
+        special,
+    )
+}
+
+/// Builds ChatML prompt token IDs with an optional locked `language <lang><asr_text>` + token-ID
+/// prefix for official `Qwen3-ASR` chunk-based streaming with prefix rollback.
+pub fn build_asr_prompt_tokens_with_prefix(
+    tokenizer: &Qwen3Tokenizer,
+    n_audio_frames: usize,
+    vocab: &PersonalVocabulary,
+    force_language: Option<&str>,
+    forced_prefix_tokens: &[u32],
+    special: AsrSpecialTokenIds,
+) -> Result<(Vec<u32>, usize)> {
     let context = build_asr_context(vocab);
 
-    let mut ids = Vec::with_capacity(n_audio_frames + 64);
+    let mut ids = Vec::with_capacity(n_audio_frames + forced_prefix_tokens.len() + 64);
     ids.push(special.im_start);
     ids.extend(tokenizer.encode("system\n", false)?);
     if !context.is_empty() {
@@ -201,6 +290,7 @@ pub fn build_asr_prompt_tokens(
         } else {
             ids.extend(tokenizer.encode("<asr_text>", true)?);
         }
+        ids.extend_from_slice(forced_prefix_tokens);
     }
 
     Ok((ids, audio_pad_start))
@@ -2290,6 +2380,140 @@ impl Qwen3AsrEngine {
             raw_text,
             language,
             token_ids,
+            timings: AsrTimings {
+                mel_ms,
+                audio_encoder_ms,
+                prefill_ms,
+                decode_ms,
+                total_ms,
+                mel_frames: mel.n_frames,
+                audio_frames,
+                prompt_tokens: prompt_len,
+                generated_tokens,
+                decode_tok_per_sec,
+            },
+        })
+    }
+
+    /// Runs one native `Qwen3-ASR-0.6B` chunk-based streaming decode pass with official
+    /// prefix rollback (`unfixed_chunk_num` cold-start chunks + `unfixed_token_num` rollback).
+    ///
+    /// `pcm_16k` is the accumulated 16 kHz mono audio for the current Segment so far.
+    pub fn transcribe_chunk_step(
+        &mut self,
+        pcm_16k: &[f32],
+        vocab: &PersonalVocabulary,
+        state: &mut Qwen3ChunkStreamState,
+        stream_cfg: Qwen3ChunkStreamConfig,
+    ) -> Result<AsrTranscription> {
+        let total_start = Instant::now();
+
+        let mel_start = Instant::now();
+        let mel = self.mel_extractor.extract(pcm_16k)?;
+        let mel_ms = mel_start.elapsed().as_secs_f64() * 1000.0;
+
+        let model = self
+            .gpu_model
+            .as_mut()
+            .ok_or(VulkanEngineError::Unloaded)?;
+
+        let enc_start = Instant::now();
+        let audio_frames = model.run_audio_encoder(&mel)?;
+        let audio_encoder_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (prompt_lang, prefix_tokens, rollback_tail) = {
+            let (lang, prefix, tail) =
+                compute_rollback_prefix(state, stream_cfg, self.config.force_language.as_deref());
+            (lang.map(str::to_string), prefix.to_vec(), tail.to_vec())
+        };
+
+        let (prompt_tokens, audio_pad_start) = build_asr_prompt_tokens_with_prefix(
+            &self.tokenizer,
+            audio_frames,
+            vocab,
+            prompt_lang.as_deref(),
+            &prefix_tokens,
+            self.special_ids,
+        )?;
+        let prompt_len = prompt_tokens.len();
+
+        let remaining_kv = model.kv_cache.max_seq_len().saturating_sub(prompt_len);
+        if remaining_kv == 0 {
+            return Err(VulkanEngineError::Model(format!(
+                "streaming prompt ({prompt_len}) reached KV cache capacity ({})",
+                model.kv_cache.max_seq_len()
+            )));
+        }
+        let max_new_tokens = self.config.max_new_tokens.min(remaining_kv);
+
+        // Reuse the rolled-back tail tokens as speculative draft candidates so unchanged boundary
+        // tokens verify in a single batched WMMA pass instead of autoregressive steps.
+        let draft_source = (rollback_tail.len() >= 2).then_some(rollback_tail.as_slice());
+
+        let tokenizer = &self.tokenizer;
+        let (new_token_ids, prefill_ms, decode_ms) = model.decode_with_spliced_audio(
+            &prompt_tokens,
+            audio_pad_start,
+            audio_frames,
+            max_new_tokens,
+            draft_source,
+            |id| tokenizer.is_stop_token(id),
+        )?;
+
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let generated_tokens = new_token_ids.len();
+        let decode_tok_per_sec = decode_tok_per_sec(generated_tokens, decode_ms);
+
+        let (language, full_text_tokens, text, raw_text) = if let Some(lang) = prompt_lang {
+            let mut combined = Vec::with_capacity(prefix_tokens.len() + new_token_ids.len());
+            combined.extend_from_slice(&prefix_tokens);
+            // Guard against a stray leading `<asr_text>` if the model ever repeats it.
+            let tail_slice = match self.special_ids.asr_text {
+                Some(tag) if new_token_ids.first() == Some(&tag) => &new_token_ids[1..],
+                _ => &new_token_ids[..],
+            };
+            combined.extend_from_slice(tail_slice);
+            let decoded = self.tokenizer.decode(&combined).trim().to_string();
+            let raw = format!("language {lang}<asr_text>{decoded}");
+            (lang, combined, decoded, raw)
+        } else {
+            let raw = self.tokenizer.decode_with_special(&new_token_ids);
+            let (lang, parsed_text) = parse_asr_output(&raw, None);
+            let text_toks = if lang.is_empty() && parsed_text.is_empty() {
+                Vec::new()
+            } else if let Some(tag_id) = self.special_ids.asr_text {
+                if let Some(pos) = new_token_ids.iter().position(|&id| id == tag_id) {
+                    new_token_ids[pos + 1..].to_vec()
+                } else {
+                    self.tokenizer.encode(&parsed_text, false)?
+                }
+            } else {
+                self.tokenizer.encode(&parsed_text, false)?
+            };
+            let decoded = if text_toks.is_empty() {
+                parsed_text
+            } else {
+                self.tokenizer.decode(&text_toks).trim().to_string()
+            };
+            (lang, text_toks, decoded, raw)
+        };
+
+        // Advance streaming state only once real speech text or language has appeared so leading
+        // silence never prematurely consumes `unfixed_chunk_num`.
+        if !language.is_empty() {
+            state.language = language.clone();
+        }
+        if !text.is_empty() || !state.text.is_empty() {
+            state.text_tokens = full_text_tokens.clone();
+            state.text = text.clone();
+            state.chunk_id = state.chunk_id.saturating_add(1);
+        }
+
+        Ok(AsrTranscription {
+            text,
+            raw_text,
+            language,
+            token_ids: full_text_tokens,
             timings: AsrTimings {
                 mel_ms,
                 audio_encoder_ms,

@@ -297,6 +297,54 @@ pub enum MemoryMode {
     FullUnload,
 }
 
+/// Live-streaming speech recognition mode selectable via `config.toml` or System Tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StreamingMode {
+    /// Default 3-stage pipeline: real-time Streaming Zipformer + Qwen3-ASR second-pass + optional Revision.
+    #[default]
+    #[serde(rename = "realtime", alias = "zipformer", alias = "streaming")]
+    RealtimeZipformer,
+    /// Prototype native `Qwen3-ASR-0.6B` chunk-based streaming with prefix rollback.
+    #[serde(rename = "qwen3-chunk", alias = "qwen3_chunk", alias = "chunk")]
+    Qwen3Chunk,
+    /// Prototype native `Qwen3-ASR-1.7B` chunk-based streaming with prefix rollback.
+    #[serde(
+        rename = "qwen3-chunk-1.7b",
+        alias = "qwen3_chunk_1_7b",
+        alias = "qwen3-1.7b",
+        alias = "chunk-1.7b"
+    )]
+    Qwen3Chunk1_7B,
+}
+
+impl StreamingMode {
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::RealtimeZipformer => "realtime",
+            Self::Qwen3Chunk => "qwen3-chunk",
+            Self::Qwen3Chunk1_7B => "qwen3-chunk-1.7b",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::RealtimeZipformer => "Realtime Streaming (Zipformer)",
+            Self::Qwen3Chunk => "Chunk Streaming (Qwen3-ASR 0.6B)",
+            Self::Qwen3Chunk1_7B => "Chunk Streaming (Qwen3-ASR 1.7B)",
+        }
+    }
+
+    pub const fn is_qwen3_chunk(self) -> bool {
+        matches!(self, Self::Qwen3Chunk | Self::Qwen3Chunk1_7B)
+    }
+}
+
+impl fmt::Display for StreamingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_label())
+    }
+}
+
 /// User-maintained domain terms and proper nouns supplied to bias recognition and Revision
 /// against mishearing specialized words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +459,9 @@ pub struct Segment {
 pub struct StreamingUpdate {
     /// Incremental Live Stream text to type directly into the active input field.
     pub live_stream_delta: String,
+    /// Optional full replacement text for the current uncommitted Segment (used by chunk-based
+    /// streaming with prefix rollback, applied via minimal-diff Backspace + paced Unicode typing).
+    pub live_stream_replace: Option<String>,
     /// Optional completed pause-delimited Segment ready for second-pass recognition + Revision.
     pub completed_segment: Option<Segment>,
     /// Normalized audio amplitude in `[0.0, 1.0]` for visual status feedback.
@@ -477,6 +528,8 @@ pub enum HostEvent {
     TrayQuitRequested,
     TrayOpenSettingsRequested,
     TrayToggleAutoStartRequested,
+    TraySelectStreamingMode(StreamingMode),
+    TrayToggleRevisionRequested,
     SettingsTriggerHotkeyChanged(TriggerHotkey),
     SettingsAutoStartChanged(bool),
 }

@@ -22,8 +22,11 @@ use crate::qwen3::{ForwardTimings, Qwen3GpuModel};
 use crate::speculative::SpeculativeConfig;
 use crate::tokenizer::{Qwen3Tokenizer, REVISION_PROMPT_SUFFIX};
 use crate::vk::{GpuDeviceInfo, VulkanContext};
-pub use backend::{GpuPipelineTelemetry, VulkanGpuBackend, VulkanGpuConfig};
-pub use qwen3_asr::{AsrConfig, AsrTimings, AsrTranscription, Qwen3AsrEngine};
+pub use backend::{AsrModelVariant, GpuPipelineTelemetry, VulkanGpuBackend, VulkanGpuConfig};
+pub use qwen3_asr::{
+    compute_rollback_prefix, AsrConfig, AsrTimings, AsrTranscription, Qwen3AsrEngine,
+    Qwen3ChunkStreamConfig, Qwen3ChunkStreamState,
+};
 
 #[derive(Debug, Error)]
 pub enum VulkanEngineError {

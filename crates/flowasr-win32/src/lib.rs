@@ -17,7 +17,7 @@ pub mod host {
     use crate::injector::PacedInjector;
     use crate::safety_guard::{current_foreground_hwnd, SafetyGuardHooks, SafetyGuardState};
     use crate::tray::win32_tray::{SystemTray, TrayMessenger};
-    use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
+    use flowasr_core::domain::{CapsuleState, HostEvent, StreamingMode, TriggerHotkey};
     use flowasr_core::traits::{AudioStreamHandle, DesktopHost, HostError};
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Receiver};
@@ -180,6 +180,14 @@ pub mod host {
 
         fn show_settings_window(&self, hotkey: &TriggerHotkey, auto_start: bool) {
             self.tray_messenger.open_settings(hotkey, auto_start);
+        }
+
+        fn sync_streaming_mode(&self, mode: StreamingMode) {
+            self.tray_messenger.sync_streaming_mode(mode);
+        }
+
+        fn sync_revision_enabled(&self, enabled: bool) {
+            self.tray_messenger.sync_revision_enabled(enabled);
         }
 
         fn notify_tray(&self, title: &str, body: &str) {
