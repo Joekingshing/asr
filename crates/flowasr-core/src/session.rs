@@ -66,13 +66,25 @@ impl GpuReloadTask {
         Self { finished, handle }
     }
 
-    fn spawn_asr_only(backend: Arc<dyn InferenceBackend>) -> Self {
+    fn spawn_for_chunk_mode(
+        backend: Arc<dyn InferenceBackend>,
+        mode: StreamingMode,
+        enable_revision: bool,
+        vocab: PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Self {
         let finished = Arc::new(AtomicBool::new(false));
         let finished_flag = Arc::clone(&finished);
         let handle = thread::Builder::new()
             .name("flowasr-asr-preload".to_string())
             .spawn(move || {
-                let result = backend.preload_asr_only();
+                let result = (|| {
+                    backend.preload_asr_for_mode(mode)?;
+                    if enable_revision && backend.revision_engine().is_some() {
+                        backend.ensure_revision_ready(&vocab, shift_enter_newlines)?;
+                    }
+                    Ok(())
+                })();
                 finished_flag.store(true, Ordering::Release);
                 result
             })
@@ -98,6 +110,7 @@ impl GpuReloadTask {
 struct ActiveSessionState {
     session: DictationSession,
     streaming_mode: StreamingMode,
+    revision_enabled: bool,
     completed_segments: Vec<Segment>,
     live_audio_level: f32,
     continuous_silence_samples: u64,
@@ -112,6 +125,7 @@ impl ActiveSessionState {
     fn new(
         id: u64,
         streaming_mode: StreamingMode,
+        revision_enabled: bool,
         stream: Box<dyn StreamingAsr>,
         audio: AudioStreamHandle,
     ) -> Self {
@@ -124,6 +138,7 @@ impl ActiveSessionState {
                 safety_guard_tripped: false,
             },
             streaming_mode,
+            revision_enabled,
             completed_segments: Vec::new(),
             live_audio_level: 0.0,
             continuous_silence_samples: 0,
@@ -184,6 +199,7 @@ impl DictationController {
         host.set_session_active(false);
         host.update_capsule(CapsuleState::Hidden);
         host.sync_streaming_mode(config.streaming_mode);
+        host.sync_revision_enabled(config.enable_revision);
 
         for warning in backend.startup_warnings() {
             host.notify_tray("FlowASR", &warning);
@@ -423,8 +439,32 @@ impl DictationController {
                     "FlowASR Streaming Mode",
                     &format!("Active mode: {}{suffix}", new_mode.display_label()),
                 );
-                if new_mode == StreamingMode::Qwen3Chunk && self.active.is_none() {
-                    self.trigger_background_asr_preload();
+                if new_mode.is_qwen3_chunk() && self.active.is_none() {
+                    self.trigger_background_chunk_preload(new_mode);
+                }
+            }
+            HostEvent::TrayToggleRevisionRequested => {
+                let next = !self.config.enable_revision;
+                self.config.enable_revision = next;
+                self.host.sync_revision_enabled(next);
+                if let Some(path) = self.config_path.as_deref() {
+                    AppConfig::persist_enable_revision(path, next)?;
+                }
+                let suffix = if self.active.is_some() {
+                    " (takes effect on next dictation)"
+                } else {
+                    ""
+                };
+                self.host.notify_tray(
+                    "FlowASR Revision",
+                    &format!(
+                        "Post-Speech Revision (Qwen3-1.7B): {}{suffix}",
+                        if next { "Enabled" } else { "Disabled" }
+                    ),
+                );
+                if next && self.active.is_none() && self.config.streaming_mode.is_qwen3_chunk() {
+                    let mode = self.config.streaming_mode;
+                    self.trigger_background_chunk_preload(mode);
                 }
             }
             HostEvent::SettingsTriggerHotkeyChanged(new_hotkey) => {
@@ -503,6 +543,7 @@ impl DictationController {
     fn start_session(&mut self) -> Result<(), ControllerError> {
         self.reap_finished_gpu_reload();
         let mode = self.config.streaming_mode;
+        let revision_enabled = self.config.enable_revision;
         let stream = match self
             .backend
             .create_streaming_asr(mode, &self.config.personal_vocabulary)
@@ -513,7 +554,10 @@ impl DictationController {
                 self.hybrid_latched_toggle = false;
                 let msg = match (&err, mode) {
                     (InferenceError::ModelMissing(detail), StreamingMode::Qwen3Chunk) => format!(
-                        "Qwen3-ASR chunk streaming unavailable ({detail}). Check [models].second_pass_asr_model in config.toml."
+                        "Qwen3-ASR 0.6B chunk streaming unavailable ({detail}). Check [models].second_pass_asr_model in config.toml."
+                    ),
+                    (InferenceError::ModelMissing(detail), StreamingMode::Qwen3Chunk1_7B) => format!(
+                        "Qwen3-ASR 1.7B chunk streaming unavailable ({detail}). Check [models].second_pass_asr_1_7b_model in config.toml."
                     ),
                     (InferenceError::ModelMissing(detail), StreamingMode::RealtimeZipformer) => format!(
                         "Streaming ASR unavailable ({detail}). Check [models].streaming_zipformer_dir in config.toml."
@@ -538,7 +582,13 @@ impl DictationController {
 
         self.auto_stopped_by_long_silence = false;
         self.last_activity_at = Instant::now();
-        self.active = Some(ActiveSessionState::new(id, mode, stream, audio));
+        self.active = Some(ActiveSessionState::new(
+            id,
+            mode,
+            revision_enabled,
+            stream,
+            audio,
+        ));
 
         self.host.set_session_active(true);
         if let Err(err) = self.host.set_safety_guard_active(true) {
@@ -552,7 +602,9 @@ impl DictationController {
         // right away while unloaded GPU models load in the background.
         match mode {
             StreamingMode::RealtimeZipformer => self.trigger_background_gpu_reload(),
-            StreamingMode::Qwen3Chunk => self.trigger_background_asr_preload(),
+            StreamingMode::Qwen3Chunk | StreamingMode::Qwen3Chunk1_7B => {
+                self.trigger_background_chunk_preload(mode);
+            }
         }
         Ok(())
     }
@@ -789,15 +841,16 @@ impl DictationController {
             return Ok(());
         }
 
-        let session_mode = self
+        let (session_mode, revision_enabled) = self
             .active
             .as_ref()
-            .map(|a| a.streaming_mode)
-            .unwrap_or(self.config.streaming_mode);
+            .map(|a| (a.streaming_mode, a.revision_enabled))
+            .unwrap_or((self.config.streaming_mode, self.config.enable_revision));
 
-        // In prototype Qwen3Chunk mode, skip Stage-2 second-pass ASR and Stage-3 LLM Revision
-        // completely so the user experiences pure native Qwen3-ASR-0.6B chunk streaming + rollback.
-        if session_mode == StreamingMode::Qwen3Chunk {
+        // In Qwen3 chunk-streaming modes (0.6B or 1.7B), Stage-2 second-pass ASR is always
+        // skipped because the chunk stream's final flush already ran Qwen3-ASR on the full Segment.
+        // Stage-3 Qwen3-1.7B Revision runs iff `revision_enabled` is checked in config / tray menu.
+        if session_mode.is_qwen3_chunk() {
             let segment_text = if !segment.live_stream_text.is_empty() {
                 segment.live_stream_text.clone()
             } else {
@@ -828,6 +881,32 @@ impl DictationController {
                 String::new()
             } else if segment_text.is_empty() {
                 committed_snapshot
+            } else if revision_enabled {
+                let rev_ready = self.ensure_revision_ready_for_chunk_mode();
+                if self.host.is_session_cancelled() {
+                    return Ok(());
+                }
+                if self
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| a.session.safety_guard_tripped)
+                {
+                    if let Some(active) = self.active.as_mut() {
+                        active.uncommitted_live_text.clear();
+                    }
+                    return Ok(());
+                }
+                match self.compute_revision_outcome(&segment_text, &combined_transcript, rev_ready)
+                {
+                    RevisionOutput::Clear => String::new(),
+                    RevisionOutput::Text(revised) => {
+                        let vocab_normalized = normalize_personal_vocabulary(
+                            &revised,
+                            &self.config.personal_vocabulary,
+                        );
+                        format_revision_text(&vocab_normalized, self.config.shift_enter_newlines)
+                    }
+                }
             } else {
                 let vocab_normalized = normalize_personal_vocabulary(
                     &combined_transcript,
@@ -835,6 +914,10 @@ impl DictationController {
                 );
                 format_revision_text(&vocab_normalized, self.config.shift_enter_newlines)
             };
+
+            if self.host.is_session_cancelled() {
+                return Ok(());
+            }
 
             let applied = self.apply_minimal_diff_to_host(&target_text)?;
             if applied {
@@ -896,8 +979,10 @@ impl DictationController {
             RevisionOutput::Clear
         } else if segment_text.is_empty() {
             RevisionOutput::Text(committed_snapshot)
-        } else {
+        } else if revision_enabled {
             self.compute_revision_outcome(&segment_text, &combined_transcript, gpu_ready)
+        } else {
+            RevisionOutput::Text(combined_transcript.clone())
         };
 
         if self.host.is_session_cancelled() {
@@ -1022,16 +1107,63 @@ impl DictationController {
         self.gpu_reload_task = Some(task);
     }
 
-    fn trigger_background_asr_preload(&mut self) {
+    fn trigger_background_chunk_preload(&mut self, mode: StreamingMode) {
         self.reap_finished_gpu_reload();
-        if self.backend.second_pass_asr().is_none() || self.gpu_reload_task.is_some() {
+        if self.gpu_reload_task.is_some() {
             return;
         }
-        if self.backend.gpu_lifecycle().is_loaded() {
-            return;
-        }
-        let task = GpuReloadTask::spawn_asr_only(Arc::clone(&self.backend));
+        let task = GpuReloadTask::spawn_for_chunk_mode(
+            Arc::clone(&self.backend),
+            mode,
+            self.config.enable_revision,
+            self.config.personal_vocabulary.clone(),
+            self.config.shift_enter_newlines,
+        );
         self.gpu_reload_task = Some(task);
+    }
+
+    fn ensure_revision_ready_for_chunk_mode(&mut self) -> bool {
+        if self.backend.revision_engine().is_none() {
+            return false;
+        }
+        if let Some(task) = self.gpu_reload_task.take() {
+            while !task.is_finished() {
+                if self.host.is_session_cancelled() {
+                    self.gpu_reload_task = Some(task);
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            match task.join() {
+                Ok(()) => {
+                    self.last_gpu_warning = None;
+                    if let Some(active) = self.active.as_mut() {
+                        active.gpu_degraded = false;
+                    }
+                    return true;
+                }
+                Err(err) => {
+                    self.handle_gpu_load_error(err);
+                    return false;
+                }
+            }
+        }
+        if self.active.as_ref().is_some_and(|a| a.gpu_degraded) {
+            return false;
+        }
+        match self.backend.ensure_revision_ready(
+            &self.config.personal_vocabulary,
+            self.config.shift_enter_newlines,
+        ) {
+            Ok(()) => {
+                self.last_gpu_warning = None;
+                true
+            }
+            Err(err) => {
+                self.handle_gpu_load_error(err);
+                false
+            }
+        }
     }
 
     fn reap_finished_gpu_reload(&mut self) {

@@ -186,6 +186,10 @@ pub mod host {
             self.tray_messenger.sync_streaming_mode(mode);
         }
 
+        fn sync_revision_enabled(&self, enabled: bool) {
+            self.tray_messenger.sync_revision_enabled(enabled);
+        }
+
         fn notify_tray(&self, title: &str, body: &str) {
             self.tray_messenger.notify(title, body);
         }

@@ -144,6 +144,9 @@ pub trait DesktopHost: Send + Sync {
     /// Synchronizes the System Tray streaming-mode checkmark with the active `StreamingMode`.
     fn sync_streaming_mode(&self, _mode: StreamingMode) {}
 
+    /// Synchronizes the System Tray post-speech Revision toggle checkmark.
+    fn sync_revision_enabled(&self, _enabled: bool) {}
+
     /// Shows a non-intrusive System Tray notification.
     fn notify_tray(&self, title: &str, body: &str);
 }
@@ -211,9 +214,23 @@ pub trait InferenceBackend: Send + Sync {
         self.streaming_asr().create_stream()
     }
 
-    /// Optional lightweight preload hook loading only `Qwen3-ASR-0.6B` for `StreamingMode::Qwen3Chunk`
-    /// without spending VRAM or load time on Stage-3 `Qwen3-1.7B`.
-    fn preload_asr_only(&self) -> Result<(), InferenceError> {
+    /// Optional lightweight preload hook loading the selected `Qwen3-ASR` variant (`0.6B` or `1.7B`)
+    /// for chunk-streaming modes without unnecessarily loading Stage-3 `Qwen3-1.7B`.
+    fn preload_asr_for_mode(&self, _mode: StreamingMode) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    /// Ensures the Stage-3 `Qwen3-1.7B` Revision engine is loaded and its system prompt is warm
+    /// without disturbing whichever `Qwen3-ASR` variant (`0.6B` or `1.7B`) is currently active.
+    fn ensure_revision_ready(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
+        self.gpu_lifecycle().load()?;
+        if let Some(revision) = self.revision_engine() {
+            revision.warm_system_prompt(vocab, shift_enter_newlines)?;
+        }
         Ok(())
     }
 

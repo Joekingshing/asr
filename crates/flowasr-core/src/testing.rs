@@ -115,6 +115,7 @@ struct FakeHostState {
     auto_start_error: Option<String>,
     tray_auto_start_checked: bool,
     tray_streaming_mode: StreamingMode,
+    tray_revision_enabled: bool,
     settings_window_open: bool,
     settings_displayed_hotkey: Option<TriggerHotkey>,
     settings_auto_start_checked: bool,
@@ -150,6 +151,7 @@ impl FakeDesktopHost {
                 auto_start_error: None,
                 tray_auto_start_checked: false,
                 tray_streaming_mode: StreamingMode::RealtimeZipformer,
+                tray_revision_enabled: true,
                 settings_window_open: false,
                 settings_displayed_hotkey: None,
                 settings_auto_start_checked: false,
@@ -189,6 +191,10 @@ impl FakeDesktopHost {
 
     pub fn tray_streaming_mode(&self) -> StreamingMode {
         self.state.lock().unwrap().tray_streaming_mode
+    }
+
+    pub fn tray_revision_enabled(&self) -> bool {
+        self.state.lock().unwrap().tray_revision_enabled
     }
 
     pub fn close_settings_window(&self) {
@@ -510,6 +516,10 @@ impl DesktopHost for FakeDesktopHost {
 
     fn sync_streaming_mode(&self, mode: StreamingMode) {
         self.state.lock().unwrap().tray_streaming_mode = mode;
+    }
+
+    fn sync_revision_enabled(&self, enabled: bool) {
+        self.state.lock().unwrap().tray_revision_enabled = enabled;
     }
 
     fn show_settings_window(&self, hotkey: &TriggerHotkey, auto_start: bool) {

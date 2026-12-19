@@ -28,6 +28,9 @@ fn real_model_paths() -> ModelPathsConfig {
         second_pass_asr_model: std::env::var("FLOWASR_QWEN3_ASR_GGUF")
             .map(PathBuf::from)
             .unwrap_or_else(|_| root.join("models/qwen3-asr-0.6b-q4_k.gguf")),
+        second_pass_asr_1_7b_model: std::env::var("FLOWASR_QWEN3_ASR_1_7B_GGUF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| root.join("models/qwen3-asr-1.7b-q4_k.gguf")),
         revision_model: std::env::var("FLOWASR_QWEN3_1_7B_GGUF")
             .map(PathBuf::from)
             .unwrap_or_else(|_| root.join("models/Qwen3-1.7B-Q4_K_M.gguf")),
@@ -484,6 +487,7 @@ fn real_zipformer_gracefully_continues_live_stream_when_gpu_models_are_missing()
         models: ModelPathsConfig {
             streaming_zipformer_dir: paths.streaming_zipformer_dir,
             second_pass_asr_model: PathBuf::from("/nonexistent/qwen3-asr-0.6b-q4_k.gguf"),
+            second_pass_asr_1_7b_model: PathBuf::from("/nonexistent/qwen3-asr-1.7b-q4_k.gguf"),
             revision_model: PathBuf::from("/nonexistent/Qwen3-1.7B-Q4_K_M.gguf"),
         },
         ..AppConfig::default()

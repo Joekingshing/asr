@@ -300,14 +300,21 @@ pub enum MemoryMode {
 /// Live-streaming speech recognition mode selectable via `config.toml` or System Tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StreamingMode {
-    /// Default 3-stage pipeline: real-time Streaming Zipformer + Qwen3-ASR second-pass + Qwen3-1.7B Revision.
+    /// Default 3-stage pipeline: real-time Streaming Zipformer + Qwen3-ASR second-pass + optional Revision.
     #[default]
     #[serde(rename = "realtime", alias = "zipformer", alias = "streaming")]
     RealtimeZipformer,
-    /// Prototype native Qwen3-ASR-0.6B chunk-based streaming with prefix rollback
-    /// (skips Stage-2 and Stage-3 Revision to evaluate raw Qwen3-ASR chunk streaming).
+    /// Prototype native `Qwen3-ASR-0.6B` chunk-based streaming with prefix rollback.
     #[serde(rename = "qwen3-chunk", alias = "qwen3_chunk", alias = "chunk")]
     Qwen3Chunk,
+    /// Prototype native `Qwen3-ASR-1.7B` chunk-based streaming with prefix rollback.
+    #[serde(
+        rename = "qwen3-chunk-1.7b",
+        alias = "qwen3_chunk_1_7b",
+        alias = "qwen3-1.7b",
+        alias = "chunk-1.7b"
+    )]
+    Qwen3Chunk1_7B,
 }
 
 impl StreamingMode {
@@ -315,14 +322,20 @@ impl StreamingMode {
         match self {
             Self::RealtimeZipformer => "realtime",
             Self::Qwen3Chunk => "qwen3-chunk",
+            Self::Qwen3Chunk1_7B => "qwen3-chunk-1.7b",
         }
     }
 
     pub const fn display_label(self) -> &'static str {
         match self {
             Self::RealtimeZipformer => "Realtime Streaming (Zipformer)",
-            Self::Qwen3Chunk => "Chunk Streaming (Qwen3-ASR)",
+            Self::Qwen3Chunk => "Chunk Streaming (Qwen3-ASR 0.6B)",
+            Self::Qwen3Chunk1_7B => "Chunk Streaming (Qwen3-ASR 1.7B)",
         }
+    }
+
+    pub const fn is_qwen3_chunk(self) -> bool {
+        matches!(self, Self::Qwen3Chunk | Self::Qwen3Chunk1_7B)
     }
 }
 
@@ -516,6 +529,7 @@ pub enum HostEvent {
     TrayOpenSettingsRequested,
     TrayToggleAutoStartRequested,
     TraySelectStreamingMode(StreamingMode),
+    TrayToggleRevisionRequested,
     SettingsTriggerHotkeyChanged(TriggerHotkey),
     SettingsAutoStartChanged(bool),
 }

@@ -18,11 +18,20 @@ use crate::qwen3_asr::{
 use crate::vk::VulkanContext;
 use crate::{EngineConfig, Qwen3Engine, VulkanEngineError};
 
-/// Configuration for the co-resident Radeon 780M Vulkan GPU pipeline (`Qwen3-ASR-0.6B` + `Qwen3-1.7B`).
+/// Selects which `Qwen3-ASR` GGUF model variant is loaded into Heap 0 VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrModelVariant {
+    Qwen3Asr0_6B,
+    Qwen3Asr1_7B,
+}
+
+/// Configuration for the co-resident Radeon 780M Vulkan GPU pipeline (`Qwen3-ASR` + `Qwen3-1.7B`).
 #[derive(Debug, Clone, Default)]
 pub struct VulkanGpuConfig {
     /// Local path to the Stage-2 `Qwen3-ASR-0.6B` GGUF model, or `None` if unavailable/disabled.
     pub second_pass_asr_model: Option<PathBuf>,
+    /// Optional local path to the prototype `Qwen3-ASR-1.7B` GGUF model.
+    pub second_pass_asr_1_7b_model: Option<PathBuf>,
     /// Local path to the Stage-3 `Qwen3-1.7B` GGUF model, or `None` if unavailable/disabled.
     pub revision_model: Option<PathBuf>,
     /// Initial Personal Vocabulary pinned in the Stage-3 KV cache on load/reload.
@@ -52,6 +61,7 @@ pub struct GpuPipelineTelemetry {
 struct GpuEnginesState {
     ctx: Option<Arc<VulkanContext>>,
     asr: Option<Qwen3AsrEngine>,
+    active_asr_variant: Option<AsrModelVariant>,
     revision: Option<Qwen3Engine>,
 }
 
@@ -77,6 +87,7 @@ impl VulkanGpuBackend {
             state: Mutex::new(GpuEnginesState {
                 ctx: None,
                 asr: None,
+                active_asr_variant: None,
                 revision: None,
             }),
             loaded: AtomicBool::new(false),
@@ -90,24 +101,42 @@ impl VulkanGpuBackend {
         self.config.second_pass_asr_model.is_some()
     }
 
+    pub fn has_asr_1_7b(&self) -> bool {
+        self.config.second_pass_asr_1_7b_model.is_some()
+    }
+
     pub fn is_asr_loaded(&self) -> bool {
         self.asr_loaded.load(Ordering::Acquire)
     }
 
-    /// Ensures only `Qwen3-ASR-0.6B` is loaded into Heap 0 VRAM (without loading `Qwen3-1.7B`),
-    /// enabling fast startup and low VRAM usage in `StreamingMode::Qwen3Chunk`.
+    /// Ensures only `Qwen3-ASR-0.6B` is loaded into Heap 0 VRAM (without loading `Qwen3-1.7B`).
     pub fn ensure_asr_loaded(&self) -> Result<(), InferenceError> {
-        let Some(ref asr_path) = self.config.second_pass_asr_model else {
-            return Err(InferenceError::ModelMissing(
-                "Qwen3-ASR-0.6B model path is not configured or file is missing".to_string(),
-            ));
+        self.ensure_asr_variant_loaded(AsrModelVariant::Qwen3Asr0_6B)
+    }
+
+    /// Ensures the requested `Qwen3-ASR` variant (`0.6B` or `1.7B`) is loaded in Heap 0 VRAM.
+    /// Automatically unloads any previously loaded different ASR variant first so two ASR models
+    /// are never co-resident. If Heap 0 is tight while Stage-3 Revision is co-resident, transparently
+    /// unloads Revision and retries loading the requested ASR variant.
+    pub fn ensure_asr_variant_loaded(&self, variant: AsrModelVariant) -> Result<(), InferenceError> {
+        let (asr_path, label) = match variant {
+            AsrModelVariant::Qwen3Asr0_6B => (
+                self.config.second_pass_asr_model.as_ref(),
+                "Qwen3-ASR-0.6B",
+            ),
+            AsrModelVariant::Qwen3Asr1_7B => (
+                self.config.second_pass_asr_1_7b_model.as_ref(),
+                "Qwen3-ASR-1.7B",
+            ),
         };
-        if self.asr_loaded.load(Ordering::Acquire) {
-            return Ok(());
-        }
+        let Some(asr_path) = asr_path else {
+            return Err(InferenceError::ModelMissing(format!(
+                "{label} model path is not configured or file is missing"
+            )));
+        };
         if !asr_path.is_file() {
             return Err(InferenceError::ModelMissing(format!(
-                "Qwen3-ASR-0.6B model not found: {}",
+                "{label} model not found: {}",
                 asr_path.display()
             )));
         }
@@ -117,9 +146,20 @@ impl VulkanGpuBackend {
             .lock()
             .map_err(|_| InferenceError::Execution("GPU engine state lock poisoned".to_string()))?;
 
-        if st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded) {
+        if st.active_asr_variant == Some(variant)
+            && st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded)
+        {
             self.sync_state_atomics(&st);
             return Ok(());
+        }
+
+        // Switching variants: release previous ASR VRAM completely before loading the new one.
+        if st.active_asr_variant != Some(variant) {
+            if let Some(ref mut prev) = st.asr {
+                let _ = prev.unload();
+            }
+            st.asr = None;
+            st.active_asr_variant = None;
         }
 
         let ctx = match st.ctx.as_ref() {
@@ -131,23 +171,45 @@ impl VulkanGpuBackend {
             }
         };
 
-        let load_res = if let Some(ref mut asr) = st.asr {
-            asr.reload()
-        } else {
-            Qwen3AsrEngine::load_with_context(
-                Arc::clone(&ctx),
-                asr_path,
-                self.config.asr_config.clone(),
-            )
-            .map(|engine| {
-                st.asr = Some(engine);
-            })
+        let try_load_asr = |st: &mut GpuEnginesState| -> crate::Result<()> {
+            if let Some(ref mut asr) = st.asr {
+                asr.reload()
+            } else {
+                Qwen3AsrEngine::load_with_context(
+                    Arc::clone(&ctx),
+                    asr_path,
+                    self.config.asr_config.clone(),
+                )
+                .map(|engine| {
+                    st.asr = Some(engine);
+                    st.active_asr_variant = Some(variant);
+                })
+            }
+        };
+
+        let load_res = match try_load_asr(&mut st) {
+            Ok(()) => Ok(()),
+            Err(first_err) if st.revision.as_ref().is_some_and(Qwen3Engine::is_loaded) => {
+                // Heap 0 fallback: unload Revision to free VRAM and retry loading ASR.
+                if let Some(ref mut asr) = st.asr {
+                    let _ = asr.unload();
+                }
+                st.asr = None;
+                st.active_asr_variant = None;
+                if let Some(ref mut rev) = st.revision {
+                    let _ = rev.unload();
+                }
+                try_load_asr(&mut st).or(Err(first_err))
+            }
+            Err(err) => Err(err),
         };
 
         if let Err(err) = load_res {
             if let Some(ref mut asr) = st.asr {
                 let _ = asr.unload();
             }
+            st.asr = None;
+            st.active_asr_variant = None;
             self.sync_state_atomics(&st);
             return Err(map_vk_err(err));
         }
@@ -156,8 +218,90 @@ impl VulkanGpuBackend {
         Ok(())
     }
 
-    /// Runs one native `Qwen3-ASR-0.6B` chunk-based streaming decode pass with prefix rollback,
-    /// transparently loading `Qwen3-ASR-0.6B` on demand if it was previously idle-unloaded.
+    /// Ensures Stage-3 `Qwen3-1.7B` Revision is loaded and its system prompt is warm without
+    /// replacing the currently active `Qwen3-ASR` variant (`0.6B` or `1.7B`).
+    /// If Heap 0 is too tight for co-residency, automatically unloads ASR first and retries.
+    pub fn ensure_revision_loaded(
+        &self,
+        vocab: &PersonalVocabulary,
+        shift_enter_newlines: bool,
+    ) -> Result<(), InferenceError> {
+        let Some(ref rev_path) = self.config.revision_model else {
+            return Ok(());
+        };
+        if !rev_path.is_file() {
+            return Err(InferenceError::ModelMissing(format!(
+                "Revision model not found: {}",
+                rev_path.display()
+            )));
+        }
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| InferenceError::Execution("GPU engine state lock poisoned".to_string()))?;
+
+        let ctx = match st.ctx.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let created = VulkanContext::new().map_err(map_vk_err)?;
+                st.ctx = Some(Arc::clone(&created));
+                created
+            }
+        };
+
+        if !st.revision.as_ref().is_some_and(Qwen3Engine::is_loaded) {
+            let try_load_rev = |st: &mut GpuEnginesState| -> crate::Result<()> {
+                if let Some(ref mut rev) = st.revision {
+                    rev.reload()
+                } else {
+                    let mut cfg = self.config.revision_config.clone();
+                    cfg.initial_vocab = Some(vocab.clone());
+                    cfg.shift_enter_newlines = shift_enter_newlines;
+                    Qwen3Engine::load_with_context(Arc::clone(&ctx), rev_path, cfg).map(|engine| {
+                        st.revision = Some(engine);
+                    })
+                }
+            };
+
+            let load_res = match try_load_rev(&mut st) {
+                Ok(()) => Ok(()),
+                Err(first_err) if st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded) => {
+                    // Heap 0 fallback: unload ASR to free VRAM and retry loading Revision.
+                    if let Some(ref mut rev) = st.revision {
+                        let _ = rev.unload();
+                    }
+                    if let Some(ref mut asr) = st.asr {
+                        let _ = asr.unload();
+                    }
+                    try_load_rev(&mut st).or(Err(first_err))
+                }
+                Err(err) => Err(err),
+            };
+
+            if let Err(err) = load_res {
+                if let Some(ref mut rev) = st.revision {
+                    let _ = rev.unload();
+                }
+                self.sync_state_atomics(&st);
+                return Err(map_vk_err(err));
+            }
+        }
+
+        if let Some(ref mut rev) = st.revision {
+            let report = rev
+                .warm_system_prompt(vocab, shift_enter_newlines)
+                .map_err(map_vk_err)?;
+            if let Ok(mut tel) = self.telemetry.lock() {
+                tel.revision_startup_warm_ms = report.prefill_ms;
+            }
+        }
+
+        self.sync_state_atomics(&st);
+        Ok(())
+    }
+
+    /// Runs one native `Qwen3-ASR-0.6B` chunk-based streaming decode pass with prefix rollback.
     pub fn transcribe_chunk_step(
         &self,
         pcm_16k: &[f32],
@@ -165,18 +309,37 @@ impl VulkanGpuBackend {
         stream_state: &mut Qwen3ChunkStreamState,
         stream_cfg: Qwen3ChunkStreamConfig,
     ) -> Result<AsrTranscription, InferenceError> {
-        self.ensure_asr_loaded()?;
+        self.transcribe_chunk_step_for_variant(
+            AsrModelVariant::Qwen3Asr0_6B,
+            pcm_16k,
+            vocab,
+            stream_state,
+            stream_cfg,
+        )
+    }
+
+    /// Runs one native `Qwen3-ASR` (`0.6B` or `1.7B`) chunk-based streaming decode pass with
+    /// prefix rollback, loading or swapping the requested variant transparently if needed.
+    pub fn transcribe_chunk_step_for_variant(
+        &self,
+        variant: AsrModelVariant,
+        pcm_16k: &[f32],
+        vocab: &PersonalVocabulary,
+        stream_state: &mut Qwen3ChunkStreamState,
+        stream_cfg: Qwen3ChunkStreamConfig,
+    ) -> Result<AsrTranscription, InferenceError> {
+        self.ensure_asr_variant_loaded(variant)?;
 
         let mut st = self
             .state
             .lock()
             .map_err(|_| InferenceError::Execution("GPU engine state lock poisoned".to_string()))?;
         let asr = st.asr.as_mut().ok_or_else(|| {
-            InferenceError::ModelNotLoaded("Qwen3-ASR-0.6B is not loaded".to_string())
+            InferenceError::ModelNotLoaded("Qwen3-ASR is not loaded".to_string())
         })?;
         if !asr.is_loaded() {
             return Err(InferenceError::ModelNotLoaded(
-                "Qwen3-ASR-0.6B is currently unloaded".to_string(),
+                "Qwen3-ASR is currently unloaded".to_string(),
             ));
         }
 
@@ -215,7 +378,9 @@ impl VulkanGpuBackend {
 
         let asr_actually_loaded = st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded);
         let asr_ready = match self.config.second_pass_asr_model {
-            Some(_) => asr_actually_loaded,
+            Some(_) => {
+                asr_actually_loaded && st.active_asr_variant == Some(AsrModelVariant::Qwen3Asr0_6B)
+            }
             None => true,
         };
         let revision_ready = match self.config.revision_model {
@@ -280,14 +445,24 @@ impl GpuLifecycle for VulkanGpuBackend {
             .lock()
             .map_err(|_| InferenceError::Execution("GPU engine state lock poisoned".to_string()))?;
 
-        // Fast path: all configured GPU models are already resident in Heap 0.
+        // Fast path: all configured Stage-2 (0.6B) + Stage-3 GPU models are already resident.
         let asr_already = self.config.second_pass_asr_model.is_none()
-            || st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded);
+            || (st.active_asr_variant == Some(AsrModelVariant::Qwen3Asr0_6B)
+                && st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded));
         let rev_already = self.config.revision_model.is_none()
             || st.revision.as_ref().is_some_and(Qwen3Engine::is_loaded);
         if asr_already && rev_already {
             self.sync_state_atomics(&st);
             return Ok(());
+        }
+
+        // If the 1.7B ASR variant was loaded from chunk mode, release it before loading 0.6B + Revision.
+        if st.active_asr_variant == Some(AsrModelVariant::Qwen3Asr1_7B) {
+            if let Some(ref mut prev) = st.asr {
+                let _ = prev.unload();
+            }
+            st.asr = None;
+            st.active_asr_variant = None;
         }
 
         let ctx = match st.ctx.as_ref() {
@@ -335,6 +510,7 @@ impl GpuLifecycle for VulkanGpuBackend {
                 )
                 .map(|engine| {
                     st.asr = Some(engine);
+                    st.active_asr_variant = Some(AsrModelVariant::Qwen3Asr0_6B);
                 })
             };
             if let Err(err) = load_res {

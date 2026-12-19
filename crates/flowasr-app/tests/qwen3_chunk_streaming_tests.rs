@@ -12,7 +12,8 @@ use flowasr_core::traits::{
 };
 use flowasr_vulkan::{compute_rollback_prefix, Qwen3ChunkStreamConfig, Qwen3ChunkStreamState};
 use flowasr_win32::tray::{
-    tray_menu_items_with_mode, TrayMenuItem, ID_MENU_MODE_QWEN3_CHUNK, ID_MENU_MODE_REALTIME,
+    tray_menu_items_full, TrayMenuItem, ID_MENU_MODE_QWEN3_CHUNK, ID_MENU_MODE_QWEN3_CHUNK_1_7B,
+    ID_MENU_MODE_REALTIME, ID_MENU_TOGGLE_REVISION,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,20 +153,22 @@ impl InferenceBackend for DualModeTestBackend {
     ) -> Result<Box<dyn StreamingAsr>, InferenceError> {
         match mode {
             StreamingMode::RealtimeZipformer => self.realtime.create_stream(),
-            StreamingMode::Qwen3Chunk => Ok(Box::new(Qwen3ChunkStreamingAsr::new(
-                Arc::clone(&self.chunk_runner),
-                VadConfig {
-                    pause_silence_ms: 400,
-                    ..VadConfig::default()
-                },
-                vocab.clone(),
-                500, // 500 ms chunk step for fast deterministic test
-                Qwen3ChunkStreamConfig::default(),
-            ))),
+            StreamingMode::Qwen3Chunk | StreamingMode::Qwen3Chunk1_7B => {
+                Ok(Box::new(Qwen3ChunkStreamingAsr::new(
+                    Arc::clone(&self.chunk_runner),
+                    VadConfig {
+                        pause_silence_ms: 400,
+                        ..VadConfig::default()
+                    },
+                    vocab.clone(),
+                    500, // 500 ms chunk step for fast deterministic test
+                    Qwen3ChunkStreamConfig::default(),
+                )))
+            }
         }
     }
 
-    fn preload_asr_only(&self) -> Result<(), InferenceError> {
+    fn preload_asr_for_mode(&self, _mode: StreamingMode) -> Result<(), InferenceError> {
         self.preload_asr_calls.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -225,7 +228,16 @@ fn qwen3_chunk_mode_streams_with_minimal_diff_rollback_and_skips_stage2_and_stag
             .expect("init controller");
     assert_eq!(host.tray_streaming_mode(), StreamingMode::RealtimeZipformer);
 
-    // 1. Switch live to Qwen3Chunk via System Tray event -> syncs tray and persists config.toml.
+    // 1. Disable Post-Speech Revision via tray toggle and switch to Qwen3Chunk (0.6B).
+    assert!(host.tray_revision_enabled());
+    controller
+        .handle_event(HostEvent::TrayToggleRevisionRequested)
+        .expect("disable revision");
+    assert!(!controller.config().enable_revision);
+    assert!(!host.tray_revision_enabled());
+    let reloaded_rev_off = AppConfig::load_or_create(&tmp).expect("reload revision off");
+    assert!(!reloaded_rev_off.enable_revision);
+
     controller
         .handle_event(HostEvent::TraySelectStreamingMode(
             StreamingMode::Qwen3Chunk,
@@ -285,7 +297,43 @@ fn qwen3_chunk_mode_streams_with_minimal_diff_rollback_and_skips_stage2_and_stag
     assert_eq!(stage3_calls.load(Ordering::Acquire), 0);
     assert!(chunk_runner.calls() >= 2);
 
-    // 4. Switch back live to RealtimeZipformer -> Stage-2 and Stage-3 run as usual!
+    // 4. Enable Post-Speech Revision and switch to Qwen3Chunk1_7B -> Stage-2 stays skipped while
+    //    Stage-3 Revision runs on flush!
+    controller
+        .handle_event(HostEvent::TrayToggleRevisionRequested)
+        .expect("re-enable revision");
+    controller
+        .handle_event(HostEvent::TraySelectStreamingMode(
+            StreamingMode::Qwen3Chunk1_7B,
+        ))
+        .expect("switch to qwen3-chunk-1.7b");
+    assert!(host.tray_revision_enabled());
+    assert_eq!(host.tray_streaming_mode(), StreamingMode::Qwen3Chunk1_7B);
+    let reloaded_1_7b = AppConfig::load_or_create(&tmp).expect("reload 1.7b config");
+    assert_eq!(reloaded_1_7b.streaming_mode, StreamingMode::Qwen3Chunk1_7B);
+    assert!(reloaded_1_7b.enable_revision);
+
+    controller
+        .handle_event(HostEvent::TriggerHotkeyDown {
+            is_repeat: false,
+            timestamp_ms: 2000,
+        })
+        .expect("start 1.7b chunk session");
+    for _ in 0..3 {
+        host.push_audio_frame(voiced_100ms.clone());
+        controller.pump_audio().expect("pump 1.7b");
+    }
+    controller
+        .handle_event(HostEvent::TriggerHotkeyDown {
+            is_repeat: false,
+            timestamp_ms: 2400,
+        })
+        .expect("stop 1.7b chunk session");
+    assert_eq!(stage2_calls.load(Ordering::Acquire), 0);
+    assert_eq!(stage3_calls.load(Ordering::Acquire), 1);
+    assert!(host.input_box_snapshot().text().ends_with("[REVISED]"));
+
+    // 5. Switch back live to RealtimeZipformer -> persists cleanly.
     controller
         .handle_event(HostEvent::TraySelectStreamingMode(
             StreamingMode::RealtimeZipformer,
@@ -295,8 +343,13 @@ fn qwen3_chunk_mode_streams_with_minimal_diff_rollback_and_skips_stage2_and_stag
     let reloaded2 = AppConfig::load_or_create(&tmp).expect("reload realtime config");
     assert_eq!(reloaded2.streaming_mode, StreamingMode::RealtimeZipformer);
 
-    // Verify tray menu model reflects active checkmark cleanly.
-    let menu_chunk = tray_menu_items_with_mode("FlowASR — Idle", false, StreamingMode::Qwen3Chunk);
+    // Verify tray menu model reflects all 3 modes + Revision toggle cleanly.
+    let menu_chunk = tray_menu_items_full(
+        "FlowASR — Idle",
+        false,
+        StreamingMode::Qwen3Chunk1_7B,
+        false,
+    );
     assert!(menu_chunk.contains(&TrayMenuItem::Action {
         id: ID_MENU_MODE_REALTIME,
         label: StreamingMode::RealtimeZipformer.display_label().to_string(),
@@ -307,7 +360,19 @@ fn qwen3_chunk_mode_streams_with_minimal_diff_rollback_and_skips_stage2_and_stag
         id: ID_MENU_MODE_QWEN3_CHUNK,
         label: StreamingMode::Qwen3Chunk.display_label().to_string(),
         enabled: true,
+        checked: false,
+    }));
+    assert!(menu_chunk.contains(&TrayMenuItem::Action {
+        id: ID_MENU_MODE_QWEN3_CHUNK_1_7B,
+        label: StreamingMode::Qwen3Chunk1_7B.display_label().to_string(),
+        enabled: true,
         checked: true,
+    }));
+    assert!(menu_chunk.contains(&TrayMenuItem::Action {
+        id: ID_MENU_TOGGLE_REVISION,
+        label: "Post-Speech Revision (Qwen3-1.7B)".to_string(),
+        enabled: true,
+        checked: false,
     }));
 
     let _ = TriggerKey::RightAlt;
@@ -331,6 +396,7 @@ fn radeon_780m_real_qwen3_chunk_streaming_with_prefix_rollback_e2e() {
     let vocab = PersonalVocabulary::default();
     let gpu = VulkanGpuBackend::new(VulkanGpuConfig {
         second_pass_asr_model: Some(model_path),
+        second_pass_asr_1_7b_model: None,
         revision_model: None,
         initial_vocab: vocab.clone(),
         shift_enter_newlines: false,
@@ -376,4 +442,90 @@ fn radeon_780m_real_qwen3_chunk_streaming_with_prefix_rollback_e2e() {
         "test_tech.wav should exercise both cold-start and prefix-rollback chunks"
     );
     gpu.unload().expect("unload ASR");
+}
+
+#[test]
+#[ignore = "requires host AMD Radeon 780M Vulkan 1.3 GPU, E:\\FlowASR\\models\\qwen3-asr-1.7b-q4_k.gguf, Qwen3-1.7B-Q4_K_M.gguf, and test_fix.wav"]
+fn radeon_780m_real_qwen3_1_7b_chunk_streaming_and_revision_e2e() {
+    use flowasr_vulkan::audio_mel::load_wav_pcm_16k;
+    use flowasr_vulkan::{AsrConfig, AsrModelVariant, VulkanGpuBackend, VulkanGpuConfig};
+    use std::path::PathBuf;
+
+    let asr_1_7b_path = PathBuf::from(r"E:\FlowASR\models\qwen3-asr-1.7b-q4_k.gguf");
+    let rev_path = PathBuf::from(r"E:\FlowASR\models\Qwen3-1.7B-Q4_K_M.gguf");
+    let wav_path =
+        PathBuf::from(r"C:\Users\joe\AppData\Local\Temp\flowasr-bench\asr-test\test_fix.wav");
+
+    let pcm = load_wav_pcm_16k(&wav_path).expect("load test_fix.wav");
+    let vocab = PersonalVocabulary::default();
+    let gpu = VulkanGpuBackend::new(VulkanGpuConfig {
+        second_pass_asr_model: None,
+        second_pass_asr_1_7b_model: Some(asr_1_7b_path),
+        revision_model: Some(rev_path),
+        initial_vocab: vocab.clone(),
+        shift_enter_newlines: false,
+        asr_config: AsrConfig::default(),
+        revision_config: Default::default(),
+    });
+
+    gpu.ensure_asr_variant_loaded(AsrModelVariant::Qwen3Asr1_7B)
+        .expect("load Qwen3-ASR-1.7B");
+    let tel_asr = gpu.telemetry();
+    eprintln!(
+        "[1.7B ASR loaded] asr_vram={:.1} MiB, heap0={:.1} MiB, load_ms={:.1}ms",
+        tel_asr.asr_vram_bytes as f64 / (1024.0 * 1024.0),
+        tel_asr.device_local_heap_bytes as f64 / (1024.0 * 1024.0),
+        tel_asr.asr_load_ms,
+    );
+
+    let cfg = Qwen3ChunkStreamConfig::default();
+    let mut state = Qwen3ChunkStreamState::default();
+    let step = 24_000usize; // 1.5s chunks
+    let mut end = step.min(pcm.len());
+    let mut chunk_idx = 0usize;
+    loop {
+        let out = gpu
+            .transcribe_chunk_step_for_variant(
+                AsrModelVariant::Qwen3Asr1_7B,
+                &pcm[..end],
+                &vocab,
+                &mut state,
+                cfg,
+            )
+            .expect("1.7B chunk step");
+        eprintln!(
+            "[1.7B chunk #{chunk_idx} {:.2}s] total={:.1}ms (enc={:.1}ms, prefill={:.1}ms, decode={:.1}ms, gen={} tok) lang={} text={:?}",
+            end as f64 / 16_000.0,
+            out.timings.total_ms,
+            out.timings.audio_encoder_ms,
+            out.timings.prefill_ms,
+            out.timings.decode_ms,
+            out.timings.generated_tokens,
+            out.language,
+            out.text
+        );
+        if end >= pcm.len() {
+            break;
+        }
+        end = (end + step).min(pcm.len());
+        chunk_idx += 1;
+    }
+    assert!(!state.text.is_empty());
+
+    // Now test Stage-3 Qwen3-1.7B Revision co-residency (or automatic swap fallback) on Heap 0!
+    gpu.ensure_revision_loaded(&vocab, false)
+        .expect("load Qwen3-1.7B Revision");
+    let tel_both = gpu.telemetry();
+    eprintln!(
+        "[After Revision load] total_vram={:.1} MiB (asr={:.1} MiB, rev={:.1} MiB) / heap0={:.1} MiB",
+        tel_both.total_vram_bytes as f64 / (1024.0 * 1024.0),
+        tel_both.asr_vram_bytes as f64 / (1024.0 * 1024.0),
+        tel_both.revision_vram_bytes as f64 / (1024.0 * 1024.0),
+        tel_both.device_local_heap_bytes as f64 / (1024.0 * 1024.0),
+    );
+    let revised = gpu
+        .revise(&state.text, &vocab, false)
+        .expect("revise 1.7B chunk transcript");
+    eprintln!("[Revision output] {:?}", revised);
+    gpu.unload().expect("unload all");
 }

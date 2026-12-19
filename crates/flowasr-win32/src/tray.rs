@@ -8,6 +8,8 @@ pub const ID_MENU_AUTOSTART: usize = 1002;
 pub const ID_MENU_QUIT: usize = 1003;
 pub const ID_MENU_MODE_REALTIME: usize = 1004;
 pub const ID_MENU_MODE_QWEN3_CHUNK: usize = 1005;
+pub const ID_MENU_MODE_QWEN3_CHUNK_1_7B: usize = 1006;
+pub const ID_MENU_TOGGLE_REVISION: usize = 1007;
 
 /// Window class name of the hidden System Tray owner window (used to detect/activate an existing
 /// FlowASR instance on second-instance launch).
@@ -38,11 +40,22 @@ pub fn tray_menu_items(status_label: &str, auto_start_checked: bool) -> Vec<Tray
 }
 
 /// Builds the System Tray context menu items with instant live switching between
-/// Realtime Streaming (`Streaming Zipformer`) and Chunk Streaming (`Qwen3-ASR-0.6B`).
+/// Realtime Streaming (`Streaming Zipformer`) and Chunk Streaming (`Qwen3-ASR 0.6B` / `1.7B`).
 pub fn tray_menu_items_with_mode(
     status_label: &str,
     auto_start_checked: bool,
     streaming_mode: StreamingMode,
+) -> Vec<TrayMenuItem> {
+    tray_menu_items_full(status_label, auto_start_checked, streaming_mode, true)
+}
+
+/// Builds the full System Tray context menu including all 3 streaming modes and the independent
+/// Stage-3 post-speech Revision (`Qwen3-1.7B`) toggle.
+pub fn tray_menu_items_full(
+    status_label: &str,
+    auto_start_checked: bool,
+    streaming_mode: StreamingMode,
+    revision_enabled: bool,
 ) -> Vec<TrayMenuItem> {
     vec![
         TrayMenuItem::Action {
@@ -63,6 +76,19 @@ pub fn tray_menu_items_with_mode(
             label: StreamingMode::Qwen3Chunk.display_label().to_string(),
             enabled: true,
             checked: streaming_mode == StreamingMode::Qwen3Chunk,
+        },
+        TrayMenuItem::Action {
+            id: ID_MENU_MODE_QWEN3_CHUNK_1_7B,
+            label: StreamingMode::Qwen3Chunk1_7B.display_label().to_string(),
+            enabled: true,
+            checked: streaming_mode == StreamingMode::Qwen3Chunk1_7B,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: ID_MENU_TOGGLE_REVISION,
+            label: "Post-Speech Revision (Qwen3-1.7B)".to_string(),
+            enabled: true,
+            checked: revision_enabled,
         },
         TrayMenuItem::Separator,
         TrayMenuItem::Action {
@@ -101,7 +127,8 @@ pub fn tray_tooltip_for_capsule_and_mode(state: &CapsuleState, mode: StreamingMo
     let base = tray_tooltip_for_capsule(state);
     let tag = match mode {
         StreamingMode::RealtimeZipformer => "Zipformer",
-        StreamingMode::Qwen3Chunk => "Qwen3-ASR Chunk",
+        StreamingMode::Qwen3Chunk => "Qwen3-ASR 0.6B Chunk",
+        StreamingMode::Qwen3Chunk1_7B => "Qwen3-ASR 1.7B Chunk",
     };
     format!("{base} [{tag}]")
 }
@@ -144,9 +171,10 @@ impl TrayNotificationQueue {
 #[cfg(windows)]
 pub mod win32_tray {
     use super::{
-        tray_menu_items_with_mode, tray_tooltip_for_capsule_and_mode, TrayMenuItem,
-        TrayNotificationQueue, ID_MENU_AUTOSTART, ID_MENU_MODE_QWEN3_CHUNK, ID_MENU_MODE_REALTIME,
-        ID_MENU_QUIT, ID_MENU_SETTINGS, SHOW_SETTINGS_MESSAGE_NAME, TRAY_WINDOW_CLASS,
+        tray_menu_items_full, tray_tooltip_for_capsule_and_mode, TrayMenuItem,
+        TrayNotificationQueue, ID_MENU_AUTOSTART, ID_MENU_MODE_QWEN3_CHUNK,
+        ID_MENU_MODE_QWEN3_CHUNK_1_7B, ID_MENU_MODE_REALTIME, ID_MENU_QUIT, ID_MENU_SETTINGS,
+        ID_MENU_TOGGLE_REVISION, SHOW_SETTINGS_MESSAGE_NAME, TRAY_WINDOW_CLASS,
     };
     use crate::capsule::win32_capsule::StatusCapsule;
     use crate::settings_window::win32_settings::SettingsWindow;
@@ -262,6 +290,7 @@ pub mod win32_tray {
         current_hotkey: TriggerHotkey,
         auto_start_checked: bool,
         streaming_mode: StreamingMode,
+        revision_enabled: bool,
         pending_notifications: TrayNotificationQueue,
     }
 
@@ -290,6 +319,12 @@ pub mod win32_tray {
                 guard.tooltip = tray_tooltip_for_capsule_and_mode(&guard.capsule_state, mode);
             }
             self.post(WM_TRAY_SYNC_STREAMING_MODE);
+        }
+
+        pub fn sync_revision_enabled(&self, enabled: bool) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.revision_enabled = enabled;
+            }
         }
 
         pub fn open_settings(&self, hotkey: &TriggerHotkey, auto_start: bool) {
@@ -382,6 +417,7 @@ pub mod win32_tray {
                 current_hotkey: initial_hotkey,
                 auto_start_checked: initial_auto_start,
                 streaming_mode: StreamingMode::RealtimeZipformer,
+                revision_enabled: true,
                 pending_notifications: TrayNotificationQueue::new(),
             }));
             let destroyed = Arc::new(AtomicBool::new(false));
@@ -526,6 +562,14 @@ pub mod win32_tray {
                         let _ = state.event_tx.send(HostEvent::TraySelectStreamingMode(
                             StreamingMode::Qwen3Chunk,
                         ));
+                    }
+                    ID_MENU_MODE_QWEN3_CHUNK_1_7B => {
+                        let _ = state.event_tx.send(HostEvent::TraySelectStreamingMode(
+                            StreamingMode::Qwen3Chunk1_7B,
+                        ));
+                    }
+                    ID_MENU_TOGGLE_REVISION => {
+                        let _ = state.event_tx.send(HostEvent::TrayToggleRevisionRequested);
                     }
                     ID_MENU_SETTINGS => {
                         let _ = state.event_tx.send(HostEvent::TrayOpenSettingsRequested);
@@ -693,19 +737,32 @@ pub mod win32_tray {
             return;
         }
 
-        let (status_label, auto_start_checked, streaming_mode) = state
+        let (status_label, auto_start_checked, streaming_mode, revision_enabled) = state
             .shared
             .lock()
-            .map(|g| (g.tooltip.clone(), g.auto_start_checked, g.streaming_mode))
+            .map(|g| {
+                (
+                    g.tooltip.clone(),
+                    g.auto_start_checked,
+                    g.streaming_mode,
+                    g.revision_enabled,
+                )
+            })
             .unwrap_or_else(|_| {
                 (
                     "FlowASR".to_string(),
                     false,
                     StreamingMode::RealtimeZipformer,
+                    true,
                 )
             });
 
-        for item in tray_menu_items_with_mode(&status_label, auto_start_checked, streaming_mode) {
+        for item in tray_menu_items_full(
+            &status_label,
+            auto_start_checked,
+            streaming_mode,
+            revision_enabled,
+        ) {
             match item {
                 TrayMenuItem::Separator => {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
@@ -725,7 +782,11 @@ pub mod win32_tray {
                         flags |= MF_CHECKED;
                     } else if matches!(
                         id,
-                        ID_MENU_AUTOSTART | ID_MENU_MODE_REALTIME | ID_MENU_MODE_QWEN3_CHUNK
+                        ID_MENU_AUTOSTART
+                            | ID_MENU_MODE_REALTIME
+                            | ID_MENU_MODE_QWEN3_CHUNK
+                            | ID_MENU_MODE_QWEN3_CHUNK_1_7B
+                            | ID_MENU_TOGGLE_REVISION
                     ) {
                         flags |= MF_UNCHECKED;
                     }

@@ -7,7 +7,9 @@
 use flowasr_asr_stream::{PauseSegmentDetector, SegmentAudio, VadConfig};
 use flowasr_core::domain::{PersonalVocabulary, Segment, StreamingUpdate};
 use flowasr_core::traits::{InferenceError, StreamingAsr};
-use flowasr_vulkan::{Qwen3ChunkStreamConfig, Qwen3ChunkStreamState, VulkanGpuBackend};
+use flowasr_vulkan::{
+    AsrModelVariant, Qwen3ChunkStreamConfig, Qwen3ChunkStreamState, VulkanGpuBackend,
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -39,6 +41,33 @@ impl ChunkAsrStepRunner for VulkanGpuBackend {
         stream_cfg: Qwen3ChunkStreamConfig,
     ) -> Result<String, InferenceError> {
         self.transcribe_chunk_step(pcm_16k, vocab, state, stream_cfg)
+            .map(|tx| tx.text)
+    }
+}
+
+/// Runs chunk-streaming steps against a specific `Qwen3-ASR` variant (`0.6B` or `1.7B`) on the
+/// shared `VulkanGpuBackend`.
+pub struct VulkanVariantChunkRunner {
+    gpu: Arc<VulkanGpuBackend>,
+    variant: AsrModelVariant,
+}
+
+impl VulkanVariantChunkRunner {
+    pub fn new(gpu: Arc<VulkanGpuBackend>, variant: AsrModelVariant) -> Self {
+        Self { gpu, variant }
+    }
+}
+
+impl ChunkAsrStepRunner for VulkanVariantChunkRunner {
+    fn transcribe_chunk_step(
+        &self,
+        pcm_16k: &[f32],
+        vocab: &PersonalVocabulary,
+        state: &mut Qwen3ChunkStreamState,
+        stream_cfg: Qwen3ChunkStreamConfig,
+    ) -> Result<String, InferenceError> {
+        self.gpu
+            .transcribe_chunk_step_for_variant(self.variant, pcm_16k, vocab, state, stream_cfg)
             .map(|tx| tx.text)
     }
 }

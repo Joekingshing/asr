@@ -31,6 +31,7 @@ fn local_pipeline_backend_emits_clear_tray_notifications_and_never_crashes_when_
         models: ModelPathsConfig {
             streaming_zipformer_dir: dir.join("absent-zipformer"),
             second_pass_asr_model: dir.join("absent-asr.gguf"),
+            second_pass_asr_1_7b_model: dir.join("absent-asr-1.7b.gguf"),
             revision_model: dir.join("absent-rev.gguf"),
         },
         ..AppConfig::default()
@@ -112,6 +113,7 @@ fn local_pipeline_backend_resolves_relative_model_paths_from_config_directory() 
         models: ModelPathsConfig {
             streaming_zipformer_dir: PathBuf::from("models/missing-zipformer"),
             second_pass_asr_model: PathBuf::from("models/missing-asr.gguf"),
+            second_pass_asr_1_7b_model: PathBuf::from("models/missing-asr-1.7b.gguf"),
             revision_model: PathBuf::from("models/Qwen3-1.7B-Q4_K_M.gguf"),
         },
         ..AppConfig::default()

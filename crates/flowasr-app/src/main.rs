@@ -63,13 +63,18 @@ fn main() -> ExitCode {
             flowasr_app::pipeline::resolve_model_path(&config.models.streaming_zipformer_dir, Some(&config_path));
         let asr =
             flowasr_app::pipeline::resolve_model_path(&config.models.second_pass_asr_model, Some(&config_path));
+        let asr_1_7b = flowasr_app::pipeline::resolve_model_path(
+            &config.models.second_pass_asr_1_7b_model,
+            Some(&config_path),
+        );
         let rev =
             flowasr_app::pipeline::resolve_model_path(&config.models.revision_model, Some(&config_path));
         println!(
-            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} streaming_mode={:?} qwen3_chunk_size_ms={} typing_pace_ms={} shift_enter_newlines={} memory_mode={:?} gpu_idle_unload_secs={} models=(zipformer:{}, asr:{}, revision:{}) path={}",
+            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} streaming_mode={:?} enable_revision={} qwen3_chunk_size_ms={} typing_pace_ms={} shift_enter_newlines={} memory_mode={:?} gpu_idle_unload_secs={} models=(zipformer:{}, asr_0_6b:{}, asr_1_7b:{}, revision:{}) path={}",
             config.trigger_hotkey,
             config.trigger_mode,
             config.streaming_mode,
+            config.enable_revision,
             config.qwen3_chunk_size_ms,
             config.typing_pace_ms,
             config.shift_enter_newlines,
@@ -77,6 +82,7 @@ fn main() -> ExitCode {
             config.gpu_idle_unload_secs,
             if zipformer.is_dir() { "found" } else { "missing" },
             if asr.is_file() { "found" } else { "missing" },
+            if asr_1_7b.is_file() { "found" } else { "missing" },
             if rev.is_file() { "found" } else { "missing" },
             config_path.display()
         );
