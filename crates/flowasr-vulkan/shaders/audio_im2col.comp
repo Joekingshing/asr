@@ -1,0 +1,53 @@
+#version 450
+
+// Converts channels-last 2D feature map [B, H_in, W_in, C_in] to im2col matrix
+// [B_sub * H_out * W_out, C_in * 9] for 3x3 stride-2 pad-1 Conv2D.
+// Column index k = (ic * 3 + kh) * 3 + kw matches PyTorch/GGUF Conv2D weight layout
+// W[oc, ic, kh, kw] with zero weight permutation.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer In { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float dst[]; };
+
+layout(push_constant) uniform Push {
+    uint b_offset;
+    uint b_count;
+    uint h_in;
+    uint w_in;
+    uint c_in;
+    uint h_out;
+    uint w_out;
+} pc;
+
+void main() {
+    uint k_dim = pc.c_in * 9u;
+    uint m_total = pc.b_count * pc.h_out * pc.w_out;
+    uint total = m_total * k_dim;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+
+    uint row = idx / k_dim;
+    uint col = idx - row * k_dim;
+
+    uint hw_out = pc.h_out * pc.w_out;
+    uint b_local = row / hw_out;
+    uint rem = row - b_local * hw_out;
+    uint oh = rem / pc.w_out;
+    uint ow = rem - oh * pc.w_out;
+
+    uint ic = col / 9u;
+    uint k_rem = col - ic * 9u;
+    uint kh = k_rem / 3u;
+    uint kw = k_rem - kh * 3u;
+
+    int ih = int(oh * 2u + kh) - 1;
+    int iw = int(ow * 2u + kw) - 1;
+
+    float val = 0.0;
+    if (ih >= 0 && ih < int(pc.h_in) && iw >= 0 && iw < int(pc.w_in)) {
+        uint b_global = pc.b_offset + b_local;
+        uint src_idx = (((b_global * pc.h_in + uint(ih)) * pc.w_in + uint(iw)) * pc.c_in) + ic;
+        val = src[src_idx];
+    }
+    dst[idx] = val;
+}

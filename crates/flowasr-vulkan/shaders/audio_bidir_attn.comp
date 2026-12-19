@@ -1,0 +1,83 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Bidirectional (or block-diagonal windowed) Multi-Head FlashAttention for Qwen3-ASR Audio Encoder.
+// Q, K, V, Out have shape [seq_len, n_heads * head_dim] (row-major F32).
+// Dispatch: (n_heads, seq_len, 1), local_size_x = 64 (1 thread per head_dim element for head_dim <= 64).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k_buf[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v_buf[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint window_size; // 0 = full bidirectional attention; >0 = cu_seqlens block-diagonal window (e.g. 104)
+    float scale;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg_val = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sg_val;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = sg_val;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        total += s_sg[s];
+    }
+    barrier();
+    return total;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || t >= pc.seq_len) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    bool active_lane = (tid < pc.head_dim);
+    uint d_model = pc.n_heads * pc.head_dim;
+    uint h_off = h * pc.head_dim + tid;
+
+    float q_val = active_lane ? q_buf[t * d_model + h_off] : 0.0;
+
+    uint k_start = 0u;
+    uint k_end = pc.seq_len;
+    if (pc.window_size > 0u) {
+        k_start = (t / pc.window_size) * pc.window_size;
+        k_end = min(pc.seq_len, k_start + pc.window_size);
+    }
+
+    float m_max = -3.402823466e+38;
+    float l_sum = 0.0;
+    float acc = 0.0;
+
+    for (uint p = k_start; p < k_end; ++p) {
+        uint kv_idx = p * d_model + h_off;
+        float k_val = active_lane ? k_buf[kv_idx] : 0.0;
+        float score = wg_sum(q_val * k_val) * pc.scale;
+
+        float new_max = max(m_max, score);
+        float alpha = exp(m_max - new_max);
+        float beta  = exp(score - new_max);
+        l_sum = l_sum * alpha + beta;
+        m_max = new_max;
+
+        float v_val = active_lane ? v_buf[kv_idx] : 0.0;
+        acc = acc * alpha + beta * v_val;
+    }
+
+    if (active_lane) {
+        out_buf[t * d_model + h_off] = acc / l_sum;
+    }
+}

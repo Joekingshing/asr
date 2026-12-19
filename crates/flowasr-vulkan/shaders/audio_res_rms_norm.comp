@@ -1,0 +1,59 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Residual Add + RMSNorm:
+//   x[row, i] += proj[row, i]
+//   y[row, i] = x[row, i] * inv_rms * w[i]
+// Uses vec4 loads/stores + subgroupAdd (1 barrier instead of 9, eliminates residual_add barrier).
+// Dispatch: (n_rows, 1, 1), local_size_x = 256 (dim must be divisible by 4).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer Proj { vec4 proj4[]; };
+layout(set = 0, binding = 2) readonly buffer W { vec4 w4[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { vec4 y4[]; };
+
+layout(push_constant) uniform Push {
+    uint dim;
+    uint n_rows;
+    uint src_row_offset; // non-zero only when computing final output_norm on last prefill token (still updates all rows if 0)
+    float eps;
+} pc;
+
+shared float s_sg[16];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.n_rows) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint dim4 = pc.dim >> 2u;
+    uint src_base4 = (pc.src_row_offset + row) * dim4;
+    uint dst_base4 = row * dim4;
+
+    float acc = 0.0;
+    for (uint i = tid; i < dim4; i += 256u) {
+        vec4 v = x4[src_base4 + i] + proj4[src_base4 + i];
+        x4[src_base4 + i] = v;
+        acc += dot(v, v);
+    }
+
+    float sg_sum = subgroupAdd(acc);
+    float total = sg_sum;
+    if (gl_NumSubgroups > 1u) {
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sg[gl_SubgroupID] = sg_sum;
+        }
+        barrier();
+        total = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            total += s_sg[s];
+        }
+    }
+
+    float inv_rms = inversesqrt(total / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < dim4; i += 256u) {
+        y4[dst_base4 + i] = x4[src_base4 + i] * inv_rms * w4[i];
+    }
+}

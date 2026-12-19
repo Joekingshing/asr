@@ -1,0 +1,68 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// F32 matrix-vector & batched-token matrix-matrix multiply:
+// Y[m, row] = sum_{k=0..K-1} X[m, k] * W[row, k]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N;
+    uint M;
+    uint row_stride;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg_val = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return sg_val;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = sg_val;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        total += s_sg[s];
+    }
+    barrier();
+    return total;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * pc.row_stride + gl_WorkGroupID.x;
+    if (row >= pc.N) return;
+
+    uint m_start = gl_WorkGroupID.z * 8u;
+    if (m_start >= pc.M) return;
+    uint tile_m = min(8u, pc.M - m_start);
+
+    uint tid = gl_LocalInvocationID.x;
+    uint w_row_base = row * pc.K;
+
+    float acc[8];
+    for (uint tm = 0u; tm < 8u; ++tm) {
+        acc[tm] = 0.0;
+    }
+
+    for (uint k = tid; k < pc.K; k += 64u) {
+        float wv = weights[w_row_base + k];
+        for (uint tm = 0u; tm < tile_m; ++tm) {
+            acc[tm] += x[(m_start + tm) * pc.K + k] * wv;
+        }
+    }
+
+    for (uint tm = 0u; tm < tile_m; ++tm) {
+        float total = wg_sum(acc[tm]);
+        if (tid == 0u) {
+            y[(m_start + tm) * pc.N + row] = total;
+        }
+    }
+}

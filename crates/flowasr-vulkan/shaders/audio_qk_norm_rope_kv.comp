@@ -1,0 +1,85 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Zero-Barrier Wave32 Fused Per-Head Q/K RMSNorm + NeoX Half-Split RoPE + FP16 KV Cache Store!
+// 1 Wave32 (32 threads) per head (head_dim = 128): each lane holds 2 adjacent pairs
+// (2*lane, 2*lane+1) and (64+2*lane, 64+2*lane+1) in registers -> ZERO LDS, ZERO barriers,
+// 1 single subgroupAdd, direct vec2 reads/writes and packed FP16 KV writes!
+// Dispatch: (n_heads + n_kv_heads, n_tokens, 1), MUST be created with requiredSubgroupSize = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Q { vec2 q2[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec2 k2[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec2 v2[]; };
+layout(set = 0, binding = 3) readonly buffer QNorm { vec2 q_norm2[]; };
+layout(set = 0, binding = 4) readonly buffer KNorm { vec2 k_norm2[]; };
+layout(set = 0, binding = 5) writeonly buffer KCache { uint k_cache[]; };
+layout(set = 0, binding = 6) writeonly buffer VCache { uint v_cache[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint n_tokens;
+    float eps;
+    float freq_base;
+} pc;
+
+void main() {
+    uint h_idx = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h_idx >= pc.n_heads + pc.n_kv_heads || t >= pc.n_tokens) return;
+
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint quarter_dim = pc.head_dim >> 2u; // 32 for head_dim = 128
+    uint half_dim = pc.head_dim >> 1u;    // 64 for head_dim = 128
+    if (lane >= quarter_dim) return;
+
+    uint pos = pc.start_pos + t;
+    float log_base = log(pc.freq_base);
+    float inv_f0 = exp(-2.0 * float(lane * 2u)      / float(pc.head_dim) * log_base);
+    float inv_f1 = exp(-2.0 * float(lane * 2u + 1u) / float(pc.head_dim) * log_base);
+    float a0 = float(pos) * inv_f0;
+    float a1 = float(pos) * inv_f1;
+    vec2 c = vec2(cos(a0), cos(a1));
+    vec2 s = vec2(sin(a0), sin(a1));
+
+    if (h_idx < pc.n_heads) {
+        uint base2 = (t * pc.n_heads + h_idx) * half_dim;
+        vec2 lo = q2[base2 + lane];
+        vec2 hi = q2[base2 + quarter_dim + lane];
+
+        float sum_sq = subgroupAdd(dot(lo, lo) + dot(hi, hi));
+        float inv_rms = inversesqrt(sum_sq / float(pc.head_dim) + pc.eps);
+
+        vec2 nlo = lo * inv_rms * q_norm2[lane];
+        vec2 nhi = hi * inv_rms * q_norm2[quarter_dim + lane];
+
+        q2[base2 + lane]               = nlo * c - nhi * s;
+        q2[base2 + quarter_dim + lane] = nlo * s + nhi * c;
+    } else {
+        uint kvh = h_idx - pc.n_heads;
+        uint base2 = (t * pc.n_kv_heads + kvh) * half_dim;
+        vec2 lo = k2[base2 + lane];
+        vec2 hi = k2[base2 + quarter_dim + lane];
+
+        float sum_sq = subgroupAdd(dot(lo, lo) + dot(hi, hi));
+        float inv_rms = inversesqrt(sum_sq / float(pc.head_dim) + pc.eps);
+
+        vec2 nlo = lo * inv_rms * k_norm2[lane];
+        vec2 nhi = hi * inv_rms * k_norm2[quarter_dim + lane];
+
+        vec2 rlo = nlo * c - nhi * s;
+        vec2 rhi = nlo * s + nhi * c;
+
+        uint kv_pairs = pc.n_kv_heads * half_dim;
+        uint dst_base = pos * kv_pairs + kvh * half_dim;
+
+        k_cache[dst_base + lane]               = packHalf2x16(rlo);
+        k_cache[dst_base + quarter_dim + lane] = packHalf2x16(rhi);
+        v_cache[dst_base + lane]               = packHalf2x16(v2[base2 + lane]);
+        v_cache[dst_base + quarter_dim + lane] = packHalf2x16(v2[base2 + quarter_dim + lane]);
+    }
+}

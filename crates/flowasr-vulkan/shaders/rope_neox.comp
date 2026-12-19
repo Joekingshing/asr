@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Data { float data[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint head_dim;
+    uint start_pos;
+    uint n_tokens;
+    float freq_base;
+} pc;
+
+void main() {
+    uint half_dim = pc.head_dim >> 1u;
+    uint i = gl_GlobalInvocationID.x;
+    uint h = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    if (i >= half_dim || h >= pc.n_heads || t >= pc.n_tokens) return;
+
+    uint pos = pc.start_pos + t;
+    float inv_freq = exp(-2.0 * float(i) / float(pc.head_dim) * log(pc.freq_base));
+    float angle = float(pos) * inv_freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    uint base = (t * pc.n_heads + h) * pc.head_dim;
+    float x0 = data[base + i];
+    float x1 = data[base + i + half_dim];
+    data[base + i]            = x0 * c - x1 * s;
+    data[base + i + half_dim] = x0 * s + x1 * c;
+}

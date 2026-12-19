@@ -1,0 +1,85 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fast Wave32 Q6_K single-token (M = 1) matrix-vector multiply for RDNA 3 (gfx1103):
+//   Y[row] = sum_{k=0..K-1} X[k] * dequant_q6k(W[row, k])
+// 4 Wave32 subgroups (128 threads) compute 4 output rows per workgroup with non-overlapping
+// coalesced 16-bit Q6_K loads, vec2 activation loads, and zero workgroup barriers.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec2 x2[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint16_t weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N;
+} pc;
+
+void main() {
+    uint sg   = gl_SubgroupID;           // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint row  = gl_WorkGroupID.x * 4u + sg;
+    if (row >= pc.N) return;
+
+    uint h  = lane >> 4u; // 0 or 1 (half of 256-elem Q6_K block)
+    uint p  = lane & 15u; // 0..15 (byte pair -> elements 2*p, 2*p+1)
+    uint is = p >> 3u;    // 0 or 1 (16-elem scale sub-group)
+    uint sc_shift = is * 8u;
+
+    uint num_blocks = pc.K >> 8u;
+    uint row_block_base = row * num_blocks;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < num_blocks; ++b) {
+        uint h_base = (row_block_base + b) * 105u;
+
+        uint w_lo = uint(weights[h_base + h * 32u + p]);
+        uint w_hi = uint(weights[h_base + h * 32u + 16u + p]);
+        uint w_qh = uint(weights[h_base + 64u + h * 16u + p]);
+
+        uint sc_h = h_base + 96u + h * 4u;
+        float s0 = float(bitfieldExtract(int(uint(weights[sc_h + 0u]) >> sc_shift), 0, 8));
+        float s2 = float(bitfieldExtract(int(uint(weights[sc_h + 1u]) >> sc_shift), 0, 8));
+        float s4 = float(bitfieldExtract(int(uint(weights[sc_h + 2u]) >> sc_shift), 0, 8));
+        float s6 = float(bitfieldExtract(int(uint(weights[sc_h + 3u]) >> sc_shift), 0, 8));
+        float d  = unpackHalf2x16(uint(weights[h_base + 104u])).x;
+
+        uint x2_base = b * 128u + h * 64u + p;
+        vec2 x0  = x2[x2_base];
+        vec2 x1  = x2[x2_base + 16u];
+        vec2 x2v = x2[x2_base + 32u];
+        vec2 x3  = x2[x2_base + 48u];
+
+        // Low byte -> 2*p
+        uint ql0 = w_lo & 0xFFu;
+        uint qh0 = w_hi & 0xFFu;
+        uint qb0 = w_qh & 0xFFu;
+        int q1_0 = int((ql0 & 0x0Fu) | ((qb0 & 0x03u) << 4u)) - 32;
+        int q2_0 = int((qh0 & 0x0Fu) | (((qb0 >> 2u) & 0x03u) << 4u)) - 32;
+        int q3_0 = int((ql0 >> 4u)   | (((qb0 >> 4u) & 0x03u) << 4u)) - 32;
+        int q4_0 = int((qh0 >> 4u)   | (((qb0 >> 6u) & 0x03u) << 4u)) - 32;
+
+        // High byte -> 2*p + 1
+        uint ql1 = w_lo >> 8u;
+        uint qh1 = w_hi >> 8u;
+        uint qb1 = w_qh >> 8u;
+        int q1_1 = int((ql1 & 0x0Fu) | ((qb1 & 0x03u) << 4u)) - 32;
+        int q2_1 = int((qh1 & 0x0Fu) | (((qb1 >> 2u) & 0x03u) << 4u)) - 32;
+        int q3_1 = int((ql1 >> 4u)   | (((qb1 >> 4u) & 0x03u) << 4u)) - 32;
+        int q4_1 = int((qh1 >> 4u)   | (((qb1 >> 6u) & 0x03u) << 4u)) - 32;
+
+        acc += d * (s0 * (float(q1_0) * x0.x  + float(q1_1) * x0.y)
+                  + s2 * (float(q2_0) * x1.x  + float(q2_1) * x1.y)
+                  + s4 * (float(q3_0) * x2v.x + float(q3_1) * x2v.y)
+                  + s6 * (float(q4_0) * x3.x  + float(q4_1) * x3.y));
+    }
+
+    float total = subgroupAdd(acc);
+    if (lane == 0u) {
+        y[row] = total;
+    }
+}
