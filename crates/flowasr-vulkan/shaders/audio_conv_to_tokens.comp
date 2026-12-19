@@ -1,0 +1,34 @@
+#version 450
+
+// Rearranges Conv3 output [B, F, T, C] (channels-last) into [B * T, C * F]
+// matching PyTorch: (B, C, F, T).permute(0, 3, 1, 2).contiguous().view(B, T, C * F).
+// For each (b, t), feature index is c * F + f.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer In { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float dst[]; };
+
+layout(push_constant) uniform Push {
+    uint b_count;
+    uint f_dim; // 16
+    uint t_dim; // <= 13
+    uint c_dim; // 480
+} pc;
+
+void main() {
+    uint cf = pc.c_dim * pc.f_dim;
+    uint total = pc.b_count * pc.t_dim * cf;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+
+    uint row = idx / cf;          // b * t_dim + t
+    uint feat = idx - row * cf;   // c * f_dim + f
+
+    uint b = row / pc.t_dim;
+    uint t = row - b * pc.t_dim;
+    uint c = feat / pc.f_dim;
+    uint f = feat - c * pc.f_dim;
+
+    uint src_idx = (((b * pc.f_dim + f) * pc.t_dim + t) * pc.c_dim) + c;
+    dst[idx] = src[src_idx];
+}

@@ -1,0 +1,48 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint out_token[]; };
+
+layout(push_constant) uniform Push {
+    uint vocab_size;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    float best_val = -3.402823466e+38;
+    uint best_idx = 0u;
+
+    for (uint i = tid; i < pc.vocab_size; i += 256u) {
+        float v = logits[i];
+        if (v > best_val || (v == best_val && i < best_idx)) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+
+    s_val[tid] = best_val;
+    s_idx[tid] = best_idx;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float v_other = s_val[tid + stride];
+            uint  i_other = s_idx[tid + stride];
+            if (v_other > s_val[tid] || (v_other == s_val[tid] && i_other < s_idx[tid])) {
+                s_val[tid] = v_other;
+                s_idx[tid] = i_other;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        out_token[0] = s_idx[0];
+    }
+}

@@ -1,0 +1,45 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint dim;
+    uint n_rows;
+    uint src_row_offset;
+    float eps;
+} pc;
+
+shared float s_sum[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.n_rows) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint src_base = (pc.src_row_offset + row) * pc.dim;
+    uint dst_base = row * pc.dim;
+
+    float acc = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float v = x[src_base + i];
+        acc += v * v;
+    }
+    s_sum[tid] = acc;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(s_sum[0] / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        y[dst_base + i] = x[src_base + i] * inv_rms * w[i];
+    }
+}

@@ -1,0 +1,104 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Ultra-fast Wave32 Q6_K M=1 decode matvec with paired u16 loads and vec2 X loads:
+// 16 lanes per row -> 2 rows per Wave32 -> 8 rows per 128-thread WG!
+// Each lane loads 1 full u16 (2 consecutive bytes!) for ql_lo, ql_hi, and qh -> ZERO duplicate loads!
+// Dispatch: (ceil(N/8), 1, 1), MUST be created with requiredSubgroupSize = 32.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec2 x2[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint16_t weights[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N;
+} pc;
+
+int load_i8(uint h_base, uint byte_off) {
+    uint w = uint(weights[h_base + (byte_off >> 1u)]);
+    uint b = ((byte_off & 1u) == 0u) ? (w & 0xFFu) : (w >> 8u);
+    return bitfieldExtract(int(b), 0, 8);
+}
+
+void main() {
+    uint sg = gl_SubgroupID;             // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint sub_row = lane >> 4u;           // 0 or 1 (2 rows per Wave32)
+    uint t16 = lane & 15u;               // 0..15 (each thread handles 2 consecutive l values: 2*t16, 2*t16+1)
+
+    uint row = gl_WorkGroupID.x * 8u + sg * 2u + sub_row;
+    if (row >= pc.N) return;
+
+    uint is = t16 >> 3u; // 0 for l=0..15, 1 for l=16..31 (same scale for both elements of pair!)
+    uint num_blocks = pc.K >> 8u;
+    uint row_block_base = row * num_blocks;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < num_blocks; ++b) {
+        uint hb = (row_block_base + b) * 105u;
+        float d = unpackHalf2x16(uint(weights[hb + 104u])).x;
+
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            uint ql_u16_base = hb + half_idx * 32u;
+            uint qh_u16_base = hb + 64u + half_idx * 16u;
+            uint sc_byte_base = 192u + half_idx * 8u;
+
+            uint ql_lo_p = uint(weights[ql_u16_base + t16]);
+            uint ql_hi_p = uint(weights[ql_u16_base + 16u + t16]);
+            uint qh_p    = uint(weights[qh_u16_base + t16]);
+
+            float s0 = float(load_i8(hb, sc_byte_base + is));
+            float s2 = float(load_i8(hb, sc_byte_base + is + 2u));
+            float s4 = float(load_i8(hb, sc_byte_base + is + 4u));
+            float s6 = float(load_i8(hb, sc_byte_base + is + 6u));
+
+            uint x2_base = b * 128u + half_idx * 64u + t16;
+            vec2 xv0 = x2[x2_base];
+            vec2 xv1 = x2[x2_base + 16u];
+            vec2 xv2 = x2[x2_base + 32u];
+            vec2 xv3 = x2[x2_base + 48u];
+
+            // Element 0 (low byte of pair)
+            uint ql0_lo = ql_lo_p & 0xFFu;
+            uint ql0_hi = ql_hi_p & 0xFFu;
+            uint qh0    = qh_p & 0xFFu;
+            vec4 q_even = vec4(
+                float(int((ql0_lo & 0x0Fu) | ((qh0 & 0x03u) << 4u)) - 32),
+                float(int((ql0_hi & 0x0Fu) | (((qh0 >> 2u) & 0x03u) << 4u)) - 32),
+                float(int((ql0_lo >> 4u)   | (((qh0 >> 4u) & 0x03u) << 4u)) - 32),
+                float(int((ql0_hi >> 4u)   | (((qh0 >> 6u) & 0x03u) << 4u)) - 32)
+            );
+
+            // Element 1 (high byte of pair)
+            uint ql1_lo = ql_lo_p >> 8u;
+            uint ql1_hi = ql_hi_p >> 8u;
+            uint qh1    = qh_p >> 8u;
+            vec4 q_odd = vec4(
+                float(int((ql1_lo & 0x0Fu) | ((qh1 & 0x03u) << 4u)) - 32),
+                float(int((ql1_hi & 0x0Fu) | (((qh1 >> 2u) & 0x03u) << 4u)) - 32),
+                float(int((ql1_lo >> 4u)   | (((qh1 >> 4u) & 0x03u) << 4u)) - 32),
+                float(int((ql1_hi >> 4u)   | (((qh1 >> 6u) & 0x03u) << 4u)) - 32)
+            );
+
+            vec4 scales = vec4(s0, s2, s4, s6);
+            vec4 x_even = vec4(xv0.x, xv1.x, xv2.x, xv3.x);
+            vec4 x_odd  = vec4(xv0.y, xv1.y, xv2.y, xv3.y);
+
+            acc += d * dot(scales, q_even * x_even + q_odd * x_odd);
+        }
+    }
+
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+
+    if (t16 == 0u) {
+        y[row] = acc;
+    }
+}

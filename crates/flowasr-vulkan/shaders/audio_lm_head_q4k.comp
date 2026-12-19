@@ -1,0 +1,146 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Ultra-fast Wave32 Fused Q4_K LM Head + Workgroup Argmax using 128-bit uvec4 loads:
+// Each WG (4 Wave32s = 128 threads) computes 64 vocab rows (4 steps x 16 rows, 8 lanes/row),
+// with minimal VGPR pressure (1 row/lane/step -> max CU occupancy!) and ZERO logits VRAM writes!
+// Dispatch: (ceil(vocab_size / 64), 1, 1), MUST be created with requiredSubgroupSize = 32.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 2) writeonly buffer OutVals { float out_vals[]; };
+layout(set = 0, binding = 3) writeonly buffer OutIdxs { uint out_idxs[]; };
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint N; // vocab_size
+} pc;
+
+shared float s_best_v[16];
+shared uint  s_best_i[16];
+
+uint scale_byte(uint s0, uint s1, uint s2, uint idx) {
+    uint word = (idx < 4u) ? s0 : ((idx < 8u) ? s1 : s2);
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void unpack_scale_min(uint j, uint s0, uint s1, uint s2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = scale_byte(s0, s1, s2, j) & 63u;
+        mn = scale_byte(s0, s1, s2, j + 4u) & 63u;
+    } else {
+        uint b_hi = scale_byte(s0, s1, s2, j + 4u);
+        uint b_sc = scale_byte(s0, s1, s2, j - 4u);
+        uint b_m  = scale_byte(s0, s1, s2, j);
+        sc = (b_hi & 0x0Fu) | ((b_sc >> 6u) << 4u);
+        mn = (b_hi >> 4u)   | ((b_m  >> 6u) << 4u);
+    }
+}
+
+vec4 lo4(uint qw) {
+    return vec4(
+        float(qw & 0x0Fu),
+        float((qw >> 8u) & 0x0Fu),
+        float((qw >> 16u) & 0x0Fu),
+        float((qw >> 24u) & 0x0Fu)
+    );
+}
+
+vec4 hi4(uint qw) {
+    return vec4(
+        float((qw >> 4u) & 0x0Fu),
+        float((qw >> 12u) & 0x0Fu),
+        float((qw >> 20u) & 0x0Fu),
+        float((qw >> 28u) & 0x0Fu)
+    );
+}
+
+void main() {
+    uint sg = gl_SubgroupID;             // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint sub_row = lane >> 3u;           // 0..3
+    uint t8 = lane & 7u;                 // 0..7
+    uint c = t8 >> 1u;
+    uint h = t8 & 1u;
+    uint num_blocks = pc.K >> 8u;
+    uint wg_row_base = gl_WorkGroupID.x * 64u;
+
+    float best_v = -3.402823466e+38;
+    uint  best_i = 0u;
+
+    for (uint step = 0u; step < 4u; ++step) {
+        uint row = wg_row_base + step * 16u + sg * 4u + sub_row;
+        float acc = 0.0;
+        if (row < pc.N) {
+            uint sb_row_base = row * num_blocks;
+            for (uint b = 0u; b < num_blocks; ++b) {
+                uint wbase = (sb_row_base + b) * 9u;
+                uvec4 hdr = w4[wbase];
+                uvec4 qw  = w4[wbase + 1u + t8];
+
+                vec2 dm = unpackHalf2x16(hdr.x);
+                uint sc1, m1, sc2, m2;
+                unpack_scale_min(c * 2u,      hdr.y, hdr.z, hdr.w, sc1, m1);
+                unpack_scale_min(c * 2u + 1u, hdr.y, hdr.z, hdr.w, sc2, m2);
+
+                uint xb = b * 64u + c * 16u + h * 4u;
+                vec4 xl0 = x4[xb];
+                vec4 xl1 = x4[xb + 1u];
+                vec4 xl2 = x4[xb + 2u];
+                vec4 xl3 = x4[xb + 3u];
+                vec4 xh0 = x4[xb + 8u];
+                vec4 xh1 = x4[xb + 9u];
+                vec4 xh2 = x4[xb + 10u];
+                vec4 xh3 = x4[xb + 11u];
+
+                float sum_lo = dot(xl0, lo4(qw.x)) + dot(xl1, lo4(qw.y))
+                             + dot(xl2, lo4(qw.z)) + dot(xl3, lo4(qw.w));
+                vec4 slv = xl0 + xl1 + xl2 + xl3;
+                float sum_x_lo = slv.x + slv.y + slv.z + slv.w;
+
+                float sum_hi = dot(xh0, hi4(qw.x)) + dot(xh1, hi4(qw.y))
+                             + dot(xh2, hi4(qw.z)) + dot(xh3, hi4(qw.w));
+                vec4 shv = xh0 + xh1 + xh2 + xh3;
+                float sum_x_hi = shv.x + shv.y + shv.z + shv.w;
+
+                acc += (dm.x * float(sc1)) * sum_lo - (dm.y * float(m1)) * sum_x_lo
+                     + (dm.x * float(sc2)) * sum_hi - (dm.y * float(m2)) * sum_x_hi;
+            }
+        }
+
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+
+        if (t8 == 0u && row < pc.N) {
+            if (acc > best_v || (acc == best_v && row < best_i)) {
+                best_v = acc;
+                best_i = row;
+            }
+        }
+    }
+
+    if (t8 == 0u) {
+        uint slot = sg * 4u + sub_row;
+        s_best_v[slot] = best_v;
+        s_best_i[slot] = best_i;
+    }
+    barrier();
+
+    if (gl_LocalInvocationID.x == 0u) {
+        float bv = s_best_v[0];
+        uint  bi = s_best_i[0];
+        for (uint s = 1u; s < 16u; ++s) {
+            float v = s_best_v[s];
+            uint  idx = s_best_i[s];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        out_vals[gl_WorkGroupID.x] = bv;
+        out_idxs[gl_WorkGroupID.x] = bi;
+    }
+}

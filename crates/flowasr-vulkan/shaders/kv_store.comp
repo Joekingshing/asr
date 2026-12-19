@@ -1,0 +1,27 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KIn { float k_in[]; };
+layout(set = 0, binding = 1) readonly buffer VIn { float v_in[]; };
+layout(set = 0, binding = 2) writeonly buffer KCache { uint k_cache[]; };
+layout(set = 0, binding = 3) writeonly buffer VCache { uint v_cache[]; };
+
+layout(push_constant) uniform Push {
+    uint kv_dim;
+    uint start_pos;
+    uint n_tokens;
+} pc;
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    uint kv_pairs = pc.kv_dim >> 1u;
+    if (pair_idx >= kv_pairs || tok_idx >= pc.n_tokens) return;
+
+    uint src_off = tok_idx * pc.kv_dim + pair_idx * 2u;
+    uint dst_off = (pc.start_pos + tok_idx) * kv_pairs + pair_idx;
+
+    k_cache[dst_off] = packHalf2x16(vec2(k_in[src_off], k_in[src_off + 1u]));
+    v_cache[dst_off] = packHalf2x16(vec2(v_in[src_off], v_in[src_off + 1u]));
+}

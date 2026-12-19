@@ -1,0 +1,32 @@
+#version 450
+
+// Adds per-chunk SinusoidsPositionEmbedding to [num_chunks, t_chunk_out, d_model]
+// and packs the valid (unpadded) frames sequentially into [total_tokens, d_model].
+// Every full chunk contributes t_chunk_out frames (13); the last chunk contributes
+// tail_tokens frames (1..=t_chunk_out).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer In { float src[]; };
+layout(set = 0, binding = 1) readonly buffer PosEmb { float pos_emb[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float dst[]; };
+
+layout(push_constant) uniform Push {
+    uint total_tokens;
+    uint t_chunk_out;
+    uint d_model;
+} pc;
+
+void main() {
+    uint total = pc.total_tokens * pc.d_model;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+
+    uint tok = idx / pc.d_model;
+    uint d = idx - tok * pc.d_model;
+
+    uint t_in_chunk = tok % pc.t_chunk_out;
+    // Notice valid frames in chunks 0..num_chunks-2 are all full (t_chunk_out each),
+    // and valid frames in the tail chunk are its leading [0..tail_tokens) frames,
+    // so source row index equals `tok` directly!
+    dst[idx] = src[idx] + pos_emb[t_in_chunk * pc.d_model + d];
+}
