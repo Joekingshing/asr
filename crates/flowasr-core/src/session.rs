@@ -2,7 +2,8 @@ use crate::config::{AppConfig, ConfigError};
 use crate::diff::plan_buffer_diff;
 use crate::domain::{
     sanitize_live_stream_text, CapsuleState, DictationSession, HostEvent, InjectedBuffer,
-    MemoryMode, PersonalVocabulary, RevisionOutput, Segment, SessionPhase, TriggerMode,
+    MemoryMode, PersonalVocabulary, RevisionOutput, Segment, SessionPhase, StreamingMode,
+    TriggerMode,
 };
 use crate::text::{
     format_revision_text, is_session_clear_self_correction, join_session_transcript,
@@ -65,6 +66,20 @@ impl GpuReloadTask {
         Self { finished, handle }
     }
 
+    fn spawn_asr_only(backend: Arc<dyn InferenceBackend>) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::clone(&finished);
+        let handle = thread::Builder::new()
+            .name("flowasr-asr-preload".to_string())
+            .spawn(move || {
+                let result = backend.preload_asr_only();
+                finished_flag.store(true, Ordering::Release);
+                result
+            })
+            .expect("spawn flowasr-asr-preload thread");
+        Self { finished, handle }
+    }
+
     fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire) || self.handle.is_finished()
     }
@@ -82,6 +97,7 @@ impl GpuReloadTask {
 /// All per-session state that lives and dies atomically with a single active Dictation Session.
 struct ActiveSessionState {
     session: DictationSession,
+    streaming_mode: StreamingMode,
     completed_segments: Vec<Segment>,
     live_audio_level: f32,
     continuous_silence_samples: u64,
@@ -93,7 +109,12 @@ struct ActiveSessionState {
 }
 
 impl ActiveSessionState {
-    fn new(id: u64, stream: Box<dyn StreamingAsr>, audio: AudioStreamHandle) -> Self {
+    fn new(
+        id: u64,
+        streaming_mode: StreamingMode,
+        stream: Box<dyn StreamingAsr>,
+        audio: AudioStreamHandle,
+    ) -> Self {
         Self {
             session: DictationSession {
                 id,
@@ -102,6 +123,7 @@ impl ActiveSessionState {
                 segments_completed: 0,
                 safety_guard_tripped: false,
             },
+            streaming_mode,
             completed_segments: Vec::new(),
             live_audio_level: 0.0,
             continuous_silence_samples: 0,
@@ -161,6 +183,7 @@ impl DictationController {
         host.register_trigger_hotkey(config.trigger_hotkey.clone())?;
         host.set_session_active(false);
         host.update_capsule(CapsuleState::Hidden);
+        host.sync_streaming_mode(config.streaming_mode);
 
         for warning in backend.startup_warnings() {
             host.notify_tray("FlowASR", &warning);
@@ -276,7 +299,9 @@ impl DictationController {
         }
 
         let mut unloaded_any = false;
-        if self.backend.gpu_lifecycle().is_loaded() {
+        if self.backend.gpu_lifecycle().is_loaded()
+            || self.backend.gpu_lifecycle().estimated_vram_bytes() > 0
+        {
             self.backend.gpu_lifecycle().unload()?;
             unloaded_any = true;
         }
@@ -367,7 +392,9 @@ impl DictationController {
                 if let Some(task) = self.gpu_reload_task.take() {
                     let _ = task.join();
                 }
-                if self.backend.gpu_lifecycle().is_loaded() {
+                if self.backend.gpu_lifecycle().is_loaded()
+                    || self.backend.gpu_lifecycle().estimated_vram_bytes() > 0
+                {
                     let _ = self.backend.gpu_lifecycle().unload();
                 }
                 self.quit_requested = true;
@@ -380,6 +407,25 @@ impl DictationController {
             HostEvent::TrayToggleAutoStartRequested => {
                 let current = self.host.get_auto_start()?;
                 self.host.set_auto_start(!current)?;
+            }
+            HostEvent::TraySelectStreamingMode(new_mode) => {
+                self.config.streaming_mode = new_mode;
+                self.host.sync_streaming_mode(new_mode);
+                if let Some(path) = self.config_path.as_deref() {
+                    AppConfig::persist_streaming_mode(path, new_mode)?;
+                }
+                let suffix = if self.active.is_some() {
+                    " (takes effect on next dictation)"
+                } else {
+                    ""
+                };
+                self.host.notify_tray(
+                    "FlowASR Streaming Mode",
+                    &format!("Active mode: {}{suffix}", new_mode.display_label()),
+                );
+                if new_mode == StreamingMode::Qwen3Chunk && self.active.is_none() {
+                    self.trigger_background_asr_preload();
+                }
             }
             HostEvent::SettingsTriggerHotkeyChanged(new_hotkey) => {
                 self.host.register_trigger_hotkey(new_hotkey.clone())?;
@@ -456,16 +502,23 @@ impl DictationController {
 
     fn start_session(&mut self) -> Result<(), ControllerError> {
         self.reap_finished_gpu_reload();
-        let stream = match self.backend.streaming_asr().create_stream() {
+        let mode = self.config.streaming_mode;
+        let stream = match self
+            .backend
+            .create_streaming_asr(mode, &self.config.personal_vocabulary)
+        {
             Ok(s) => s,
             Err(err) => {
                 self.trigger_pressed_at_ms = None;
                 self.hybrid_latched_toggle = false;
-                let msg = match &err {
-                    InferenceError::ModelMissing(detail) => format!(
+                let msg = match (&err, mode) {
+                    (InferenceError::ModelMissing(detail), StreamingMode::Qwen3Chunk) => format!(
+                        "Qwen3-ASR chunk streaming unavailable ({detail}). Check [models].second_pass_asr_model in config.toml."
+                    ),
+                    (InferenceError::ModelMissing(detail), StreamingMode::RealtimeZipformer) => format!(
                         "Streaming ASR unavailable ({detail}). Check [models].streaming_zipformer_dir in config.toml."
                     ),
-                    other => format!("Streaming ASR failed to start: {other}"),
+                    (other, _) => format!("Streaming ASR failed to start: {other}"),
                 };
                 self.host.notify_tray("FlowASR Streaming ASR", &msg);
                 self.last_error_notified = true;
@@ -485,7 +538,7 @@ impl DictationController {
 
         self.auto_stopped_by_long_silence = false;
         self.last_activity_at = Instant::now();
-        self.active = Some(ActiveSessionState::new(id, stream, audio));
+        self.active = Some(ActiveSessionState::new(id, mode, stream, audio));
 
         self.host.set_session_active(true);
         if let Err(err) = self.host.set_safety_guard_active(true) {
@@ -497,7 +550,10 @@ impl DictationController {
 
         // Kick off non-blocking parallel GPU hot-reload immediately so Live Stream types
         // right away while unloaded GPU models load in the background.
-        self.trigger_background_gpu_reload();
+        match mode {
+            StreamingMode::RealtimeZipformer => self.trigger_background_gpu_reload(),
+            StreamingMode::Qwen3Chunk => self.trigger_background_asr_preload(),
+        }
         Ok(())
     }
 
@@ -628,12 +684,31 @@ impl DictationController {
             .as_ref()
             .is_none_or(|a| a.session.safety_guard_tripped);
 
-        if !safety_guard_tripped && !update.live_stream_delta.is_empty() {
-            let sanitized = sanitize_live_stream_text(
-                &update.live_stream_delta,
-                self.config.shift_enter_newlines,
-            );
-            let _ = self.inject_text_and_record(&sanitized, true)?;
+        if !safety_guard_tripped {
+            if let Some(full_live) = update.live_stream_replace {
+                let sanitized =
+                    sanitize_live_stream_text(&full_live, self.config.shift_enter_newlines);
+                let normalized =
+                    normalize_personal_vocabulary(&sanitized, &self.config.personal_vocabulary);
+                let committed = self
+                    .active
+                    .as_ref()
+                    .map(|a| a.committed_session_text.clone())
+                    .unwrap_or_default();
+                let target = join_session_transcript(&committed, &normalized);
+                let applied = self.apply_minimal_diff_to_host(&target)?;
+                if applied {
+                    if let Some(active) = self.active.as_mut() {
+                        active.uncommitted_live_text = normalized;
+                    }
+                }
+            } else if !update.live_stream_delta.is_empty() {
+                let sanitized = sanitize_live_stream_text(
+                    &update.live_stream_delta,
+                    self.config.shift_enter_newlines,
+                );
+                let _ = self.inject_text_and_record(&sanitized, true)?;
+            }
         }
 
         if let Some(segment) = update.completed_segment {
@@ -711,6 +786,65 @@ impl DictationController {
             if let Some(active) = self.active.as_mut() {
                 active.uncommitted_live_text.clear();
             }
+            return Ok(());
+        }
+
+        let session_mode = self
+            .active
+            .as_ref()
+            .map(|a| a.streaming_mode)
+            .unwrap_or(self.config.streaming_mode);
+
+        // In prototype Qwen3Chunk mode, skip Stage-2 second-pass ASR and Stage-3 LLM Revision
+        // completely so the user experiences pure native Qwen3-ASR-0.6B chunk streaming + rollback.
+        if session_mode == StreamingMode::Qwen3Chunk {
+            let segment_text = if !segment.live_stream_text.is_empty() {
+                segment.live_stream_text.clone()
+            } else {
+                self.active
+                    .as_ref()
+                    .map(|a| a.uncommitted_live_text.clone())
+                    .unwrap_or_default()
+            };
+            let committed_snapshot = self
+                .active
+                .as_ref()
+                .map(|a| a.committed_session_text.clone())
+                .unwrap_or_default();
+            let combined_transcript = join_session_transcript(&committed_snapshot, &segment_text);
+            let buffer_empty = self
+                .active
+                .as_ref()
+                .is_none_or(|a| a.session.injected_buffer.is_empty());
+            if combined_transcript.is_empty() && buffer_empty {
+                if let Some(active) = self.active.as_mut() {
+                    active.session.segments_completed += 1;
+                    active.uncommitted_live_text.clear();
+                }
+                return Ok(());
+            }
+
+            let target_text = if combined_transcript.is_empty() {
+                String::new()
+            } else if segment_text.is_empty() {
+                committed_snapshot
+            } else {
+                let vocab_normalized = normalize_personal_vocabulary(
+                    &combined_transcript,
+                    &self.config.personal_vocabulary,
+                );
+                format_revision_text(&vocab_normalized, self.config.shift_enter_newlines)
+            };
+
+            let applied = self.apply_minimal_diff_to_host(&target_text)?;
+            if applied {
+                if let Some(active) = self.active.as_mut() {
+                    active.committed_session_text = target_text;
+                    active.uncommitted_live_text.clear();
+                    active.session.segments_completed += 1;
+                }
+            }
+            self.last_activity_at = Instant::now();
             return Ok(());
         }
 
@@ -885,6 +1019,18 @@ impl DictationController {
             self.config.personal_vocabulary.clone(),
             self.config.shift_enter_newlines,
         );
+        self.gpu_reload_task = Some(task);
+    }
+
+    fn trigger_background_asr_preload(&mut self) {
+        self.reap_finished_gpu_reload();
+        if self.backend.second_pass_asr().is_none() || self.gpu_reload_task.is_some() {
+            return;
+        }
+        if self.backend.gpu_lifecycle().is_loaded() {
+            return;
+        }
+        let task = GpuReloadTask::spawn_asr_only(Arc::clone(&self.backend));
         self.gpu_reload_task = Some(task);
     }
 

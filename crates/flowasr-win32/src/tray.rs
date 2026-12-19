@@ -1,4 +1,4 @@
-use flowasr_core::domain::CapsuleState;
+use flowasr_core::domain::{CapsuleState, StreamingMode};
 use std::collections::VecDeque;
 
 /// Reserved System Tray context menu item IDs.
@@ -6,6 +6,8 @@ pub const ID_MENU_STATUS: usize = 1000;
 pub const ID_MENU_SETTINGS: usize = 1001;
 pub const ID_MENU_AUTOSTART: usize = 1002;
 pub const ID_MENU_QUIT: usize = 1003;
+pub const ID_MENU_MODE_REALTIME: usize = 1004;
+pub const ID_MENU_MODE_QWEN3_CHUNK: usize = 1005;
 
 /// Window class name of the hidden System Tray owner window (used to detect/activate an existing
 /// FlowASR instance on second-instance launch).
@@ -28,12 +30,39 @@ pub enum TrayMenuItem {
 /// Builds the canonical System Tray context menu items, keeping the Auto-Start checkmark
 /// synchronized with the current Windows `Run` registry state.
 pub fn tray_menu_items(status_label: &str, auto_start_checked: bool) -> Vec<TrayMenuItem> {
+    tray_menu_items_with_mode(
+        status_label,
+        auto_start_checked,
+        StreamingMode::RealtimeZipformer,
+    )
+}
+
+/// Builds the System Tray context menu items with instant live switching between
+/// Realtime Streaming (`Streaming Zipformer`) and Chunk Streaming (`Qwen3-ASR-0.6B`).
+pub fn tray_menu_items_with_mode(
+    status_label: &str,
+    auto_start_checked: bool,
+    streaming_mode: StreamingMode,
+) -> Vec<TrayMenuItem> {
     vec![
         TrayMenuItem::Action {
             id: ID_MENU_STATUS,
             label: status_label.to_string(),
             enabled: false,
             checked: false,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: ID_MENU_MODE_REALTIME,
+            label: StreamingMode::RealtimeZipformer.display_label().to_string(),
+            enabled: true,
+            checked: streaming_mode == StreamingMode::RealtimeZipformer,
+        },
+        TrayMenuItem::Action {
+            id: ID_MENU_MODE_QWEN3_CHUNK,
+            label: StreamingMode::Qwen3Chunk.display_label().to_string(),
+            enabled: true,
+            checked: streaming_mode == StreamingMode::Qwen3Chunk,
         },
         TrayMenuItem::Separator,
         TrayMenuItem::Action {
@@ -65,6 +94,16 @@ pub fn tray_tooltip_for_capsule(state: &CapsuleState) -> String {
         CapsuleState::Listening { .. } => "FlowASR — Listening".to_string(),
         CapsuleState::Revising => "FlowASR — Revising".to_string(),
     }
+}
+
+/// Formats the System Tray tooltip text including the currently active `StreamingMode`.
+pub fn tray_tooltip_for_capsule_and_mode(state: &CapsuleState, mode: StreamingMode) -> String {
+    let base = tray_tooltip_for_capsule(state);
+    let tag = match mode {
+        StreamingMode::RealtimeZipformer => "Zipformer",
+        StreamingMode::Qwen3Chunk => "Qwen3-ASR Chunk",
+    };
+    format!("{base} [{tag}]")
 }
 
 /// Bounded FIFO notification queue ensuring back-to-back tray notifications are never dropped.
@@ -105,14 +144,14 @@ impl TrayNotificationQueue {
 #[cfg(windows)]
 pub mod win32_tray {
     use super::{
-        tray_menu_items, tray_tooltip_for_capsule, TrayMenuItem, TrayNotificationQueue,
-        ID_MENU_AUTOSTART, ID_MENU_QUIT, ID_MENU_SETTINGS, SHOW_SETTINGS_MESSAGE_NAME,
-        TRAY_WINDOW_CLASS,
+        tray_menu_items_with_mode, tray_tooltip_for_capsule_and_mode, TrayMenuItem,
+        TrayNotificationQueue, ID_MENU_AUTOSTART, ID_MENU_MODE_QWEN3_CHUNK, ID_MENU_MODE_REALTIME,
+        ID_MENU_QUIT, ID_MENU_SETTINGS, SHOW_SETTINGS_MESSAGE_NAME, TRAY_WINDOW_CLASS,
     };
     use crate::capsule::win32_capsule::StatusCapsule;
     use crate::settings_window::win32_settings::SettingsWindow;
     use crate::win32_util::to_wide_null;
-    use flowasr_core::domain::{CapsuleState, HostEvent, TriggerHotkey};
+    use flowasr_core::domain::{CapsuleState, HostEvent, StreamingMode, TriggerHotkey};
     use flowasr_core::traits::HostError;
     use std::ffi::c_void;
     use std::ptr::null_mut;
@@ -153,6 +192,7 @@ pub mod win32_tray {
     const WM_TRAY_OPEN_SETTINGS: u32 = WM_APP + 5;
     const WM_TRAY_SYNC_AUTOSTART: u32 = WM_APP + 6;
     const WM_TRAY_SYNC_HOTKEY: u32 = WM_APP + 7;
+    const WM_TRAY_SYNC_STREAMING_MODE: u32 = WM_APP + 8;
 
     /// Guard ensuring only one `FlowASR.exe` tray instance runs per user session.
     /// Launching a second instance (for example, clicking a pinned taskbar icon) forwards
@@ -221,6 +261,7 @@ pub mod win32_tray {
         capsule_state: CapsuleState,
         current_hotkey: TriggerHotkey,
         auto_start_checked: bool,
+        streaming_mode: StreamingMode,
         pending_notifications: TrayNotificationQueue,
     }
 
@@ -235,12 +276,20 @@ pub mod win32_tray {
 
     impl TrayMessenger {
         pub fn update_capsule(&self, state: &CapsuleState) {
-            let text = tray_tooltip_for_capsule(state);
             if let Ok(mut guard) = self.shared.lock() {
-                guard.tooltip = text;
+                let mode = guard.streaming_mode;
+                guard.tooltip = tray_tooltip_for_capsule_and_mode(state, mode);
                 guard.capsule_state = state.clone();
             }
             self.post(WM_TRAY_UPDATE_CAPSULE);
+        }
+
+        pub fn sync_streaming_mode(&self, mode: StreamingMode) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.streaming_mode = mode;
+                guard.tooltip = tray_tooltip_for_capsule_and_mode(&guard.capsule_state, mode);
+            }
+            self.post(WM_TRAY_SYNC_STREAMING_MODE);
         }
 
         pub fn open_settings(&self, hotkey: &TriggerHotkey, auto_start: bool) {
@@ -325,10 +374,14 @@ pub mod win32_tray {
             let show_settings_msg_name = to_wide_null(SHOW_SETTINGS_MESSAGE_NAME);
 
             let shared = Arc::new(Mutex::new(TraySharedData {
-                tooltip: tray_tooltip_for_capsule(&CapsuleState::Hidden),
+                tooltip: tray_tooltip_for_capsule_and_mode(
+                    &CapsuleState::Hidden,
+                    StreamingMode::RealtimeZipformer,
+                ),
                 capsule_state: CapsuleState::Hidden,
                 current_hotkey: initial_hotkey,
                 auto_start_checked: initial_auto_start,
+                streaming_mode: StreamingMode::RealtimeZipformer,
                 pending_notifications: TrayNotificationQueue::new(),
             }));
             let destroyed = Arc::new(AtomicBool::new(false));
@@ -464,6 +517,16 @@ pub mod win32_tray {
             WM_COMMAND => {
                 let cmd_id = wparam & 0xFFFF;
                 match cmd_id {
+                    ID_MENU_MODE_REALTIME => {
+                        let _ = state.event_tx.send(HostEvent::TraySelectStreamingMode(
+                            StreamingMode::RealtimeZipformer,
+                        ));
+                    }
+                    ID_MENU_MODE_QWEN3_CHUNK => {
+                        let _ = state.event_tx.send(HostEvent::TraySelectStreamingMode(
+                            StreamingMode::Qwen3Chunk,
+                        ));
+                    }
                     ID_MENU_SETTINGS => {
                         let _ = state.event_tx.send(HostEvent::TrayOpenSettingsRequested);
                     }
@@ -515,6 +578,10 @@ pub mod win32_tray {
                 if let Ok(guard) = state.shared.lock() {
                     state.settings.sync_hotkey(&guard.current_hotkey);
                 }
+                0
+            }
+            WM_TRAY_SYNC_STREAMING_MODE => {
+                update_tray_tooltip(hwnd, state);
                 0
             }
             WM_TRAY_NOTIFY => {
@@ -626,13 +693,19 @@ pub mod win32_tray {
             return;
         }
 
-        let (status_label, auto_start_checked) = state
+        let (status_label, auto_start_checked, streaming_mode) = state
             .shared
             .lock()
-            .map(|g| (g.tooltip.clone(), g.auto_start_checked))
-            .unwrap_or_else(|_| ("FlowASR".to_string(), false));
+            .map(|g| (g.tooltip.clone(), g.auto_start_checked, g.streaming_mode))
+            .unwrap_or_else(|_| {
+                (
+                    "FlowASR".to_string(),
+                    false,
+                    StreamingMode::RealtimeZipformer,
+                )
+            });
 
-        for item in tray_menu_items(&status_label, auto_start_checked) {
+        for item in tray_menu_items_with_mode(&status_label, auto_start_checked, streaming_mode) {
             match item {
                 TrayMenuItem::Separator => {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
@@ -650,7 +723,10 @@ pub mod win32_tray {
                     }
                     if checked {
                         flags |= MF_CHECKED;
-                    } else if id == ID_MENU_AUTOSTART {
+                    } else if matches!(
+                        id,
+                        ID_MENU_AUTOSTART | ID_MENU_MODE_REALTIME | ID_MENU_MODE_QWEN3_CHUNK
+                    ) {
                         flags |= MF_UNCHECKED;
                     }
                     AppendMenuW(menu, flags, id, wide.as_ptr());

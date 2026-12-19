@@ -377,6 +377,7 @@ fn c2_ambient_room_noise_below_vad_threshold_triggers_long_silence_auto_stop() {
     for i in 0..4 {
         backend.streaming_factory().enqueue_update(StreamingUpdate {
             live_stream_delta: String::new(),
+            live_stream_replace: None,
             completed_segment: None,
             audio_level: 0.28,
             is_speech: if i < 2 { Some(false) } else { None },

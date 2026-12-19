@@ -130,6 +130,16 @@ impl PauseSegmentDetector {
         &self.config
     }
 
+    /// Returns `true` when active speech is currently buffered inside the current Segment.
+    pub fn is_in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    /// Read-only view of the accumulated 16 kHz PCM audio for the in-progress Segment.
+    pub fn current_segment_pcm(&self) -> &[f32] {
+        &self.segment_pcm
+    }
+
     /// Processes a frame of 16 kHz mono PCM samples.
     pub fn process_frame(&mut self, samples: &[f32]) -> VadUpdate {
         if samples.is_empty() {

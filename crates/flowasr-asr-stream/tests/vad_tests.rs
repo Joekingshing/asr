@@ -192,6 +192,7 @@ fn c2_real_pause_segment_detector_with_ambient_room_noise_triggers_controller_au
             let vad_update = self.vad.process_frame(samples);
             Ok(StreamingUpdate {
                 live_stream_delta: String::new(),
+                live_stream_replace: None,
                 completed_segment: vad_update.completed_segment.map(|s| Segment {
                     index: s.index,
                     audio_pcm_16k: s.audio_pcm_16k,

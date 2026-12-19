@@ -66,9 +66,11 @@ fn main() -> ExitCode {
         let rev =
             flowasr_app::pipeline::resolve_model_path(&config.models.revision_model, Some(&config_path));
         println!(
-            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} typing_pace_ms={} shift_enter_newlines={} memory_mode={:?} gpu_idle_unload_secs={} models=(zipformer:{}, asr:{}, revision:{}) path={}",
+            "FlowASR config OK: trigger_hotkey=\"{}\" trigger_mode={:?} streaming_mode={:?} qwen3_chunk_size_ms={} typing_pace_ms={} shift_enter_newlines={} memory_mode={:?} gpu_idle_unload_secs={} models=(zipformer:{}, asr:{}, revision:{}) path={}",
             config.trigger_hotkey,
             config.trigger_mode,
+            config.streaming_mode,
+            config.qwen3_chunk_size_ms,
             config.typing_pace_ms,
             config.shift_enter_newlines,
             config.memory_mode,

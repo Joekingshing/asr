@@ -377,6 +377,7 @@ impl StreamingAsr for StreamingZipformerStream {
 
         Ok(StreamingUpdate {
             live_stream_delta,
+            live_stream_replace: None,
             completed_segment,
             audio_level: vad_update.audio_level,
             is_speech: Some(vad_update.is_speech),

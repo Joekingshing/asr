@@ -6,14 +6,17 @@ pub mod testing;
 pub mod text;
 pub mod traits;
 
-pub use config::{AppConfig, ConfigError, ModelPathsConfig};
+pub use config::{
+    AppConfig, ConfigError, ModelPathsConfig, DEFAULT_QWEN3_CHUNK_SIZE_MS,
+    DEFAULT_QWEN3_UNFIXED_CHUNK_NUM, DEFAULT_QWEN3_UNFIXED_TOKEN_NUM,
+};
 pub use diff::{plan_buffer_diff, plan_minimal_diff, DiffEdit};
 pub use domain::{
     sanitize_live_stream_text, CapsuleState, DictationSession, HookDecision, HostEvent,
     InjectedBuffer, KeyboardHookPolicy, MemoryMode, PersonalVocabulary, RevisionOutput,
-    SafetyGuardEvent, Segment, SessionPhase, StreamingUpdate, TriggerHotkey, TriggerKey,
-    TriggerMode, DEFAULT_PERSONAL_VOCABULARY, FLOWASR_INJECT_MAGIC, VK_BACK_CODE, VK_ESCAPE_CODE,
-    VK_RETURN_CODE, VK_SHIFT_CODE,
+    SafetyGuardEvent, Segment, SessionPhase, StreamingMode, StreamingUpdate, TriggerHotkey,
+    TriggerKey, TriggerMode, DEFAULT_PERSONAL_VOCABULARY, FLOWASR_INJECT_MAGIC, VK_BACK_CODE,
+    VK_ESCAPE_CODE, VK_RETURN_CODE, VK_SHIFT_CODE,
 };
 pub use session::{ControllerError, DictationController, HostEventSource};
 pub use text::{

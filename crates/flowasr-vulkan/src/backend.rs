@@ -11,7 +11,10 @@ use flowasr_core::domain::{PersonalVocabulary, RevisionOutput};
 use flowasr_core::traits::{GpuLifecycle, InferenceError, RevisionEngine, SecondPassAsr};
 
 use crate::qwen3::ForwardTimings;
-use crate::qwen3_asr::{AsrConfig, AsrTimings, Qwen3AsrEngine};
+use crate::qwen3_asr::{
+    AsrConfig, AsrTimings, AsrTranscription, Qwen3AsrEngine, Qwen3ChunkStreamConfig,
+    Qwen3ChunkStreamState,
+};
 use crate::vk::VulkanContext;
 use crate::{EngineConfig, Qwen3Engine, VulkanEngineError};
 
@@ -62,6 +65,7 @@ pub struct VulkanGpuBackend {
     config: VulkanGpuConfig,
     state: Mutex<GpuEnginesState>,
     loaded: AtomicBool,
+    asr_loaded: AtomicBool,
     vram_bytes: AtomicU64,
     telemetry: Mutex<GpuPipelineTelemetry>,
 }
@@ -76,6 +80,7 @@ impl VulkanGpuBackend {
                 revision: None,
             }),
             loaded: AtomicBool::new(false),
+            asr_loaded: AtomicBool::new(false),
             vram_bytes: AtomicU64::new(0),
             telemetry: Mutex::new(GpuPipelineTelemetry::default()),
         }
@@ -83,6 +88,105 @@ impl VulkanGpuBackend {
 
     pub fn has_second_pass_asr(&self) -> bool {
         self.config.second_pass_asr_model.is_some()
+    }
+
+    pub fn is_asr_loaded(&self) -> bool {
+        self.asr_loaded.load(Ordering::Acquire)
+    }
+
+    /// Ensures only `Qwen3-ASR-0.6B` is loaded into Heap 0 VRAM (without loading `Qwen3-1.7B`),
+    /// enabling fast startup and low VRAM usage in `StreamingMode::Qwen3Chunk`.
+    pub fn ensure_asr_loaded(&self) -> Result<(), InferenceError> {
+        let Some(ref asr_path) = self.config.second_pass_asr_model else {
+            return Err(InferenceError::ModelMissing(
+                "Qwen3-ASR-0.6B model path is not configured or file is missing".to_string(),
+            ));
+        };
+        if self.asr_loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !asr_path.is_file() {
+            return Err(InferenceError::ModelMissing(format!(
+                "Qwen3-ASR-0.6B model not found: {}",
+                asr_path.display()
+            )));
+        }
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| InferenceError::Execution("GPU engine state lock poisoned".to_string()))?;
+
+        if st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded) {
+            self.sync_state_atomics(&st);
+            return Ok(());
+        }
+
+        let ctx = match st.ctx.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let created = VulkanContext::new().map_err(map_vk_err)?;
+                st.ctx = Some(Arc::clone(&created));
+                created
+            }
+        };
+
+        let load_res = if let Some(ref mut asr) = st.asr {
+            asr.reload()
+        } else {
+            Qwen3AsrEngine::load_with_context(
+                Arc::clone(&ctx),
+                asr_path,
+                self.config.asr_config.clone(),
+            )
+            .map(|engine| {
+                st.asr = Some(engine);
+            })
+        };
+
+        if let Err(err) = load_res {
+            if let Some(ref mut asr) = st.asr {
+                let _ = asr.unload();
+            }
+            self.sync_state_atomics(&st);
+            return Err(map_vk_err(err));
+        }
+
+        self.sync_state_atomics(&st);
+        Ok(())
+    }
+
+    /// Runs one native `Qwen3-ASR-0.6B` chunk-based streaming decode pass with prefix rollback,
+    /// transparently loading `Qwen3-ASR-0.6B` on demand if it was previously idle-unloaded.
+    pub fn transcribe_chunk_step(
+        &self,
+        pcm_16k: &[f32],
+        vocab: &PersonalVocabulary,
+        stream_state: &mut Qwen3ChunkStreamState,
+        stream_cfg: Qwen3ChunkStreamConfig,
+    ) -> Result<AsrTranscription, InferenceError> {
+        self.ensure_asr_loaded()?;
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| InferenceError::Execution("GPU engine state lock poisoned".to_string()))?;
+        let asr = st.asr.as_mut().ok_or_else(|| {
+            InferenceError::ModelNotLoaded("Qwen3-ASR-0.6B is not loaded".to_string())
+        })?;
+        if !asr.is_loaded() {
+            return Err(InferenceError::ModelNotLoaded(
+                "Qwen3-ASR-0.6B is currently unloaded".to_string(),
+            ));
+        }
+
+        let out = asr
+            .transcribe_chunk_step(pcm_16k, vocab, stream_state, stream_cfg)
+            .map_err(map_vk_err)?;
+        if let Ok(mut tel) = self.telemetry.lock() {
+            tel.last_asr_timings = Some(out.timings.clone());
+        }
+        Ok(out)
     }
 
     pub fn has_revision_engine(&self) -> bool {
@@ -109,8 +213,9 @@ impl VulkanGpuBackend {
         let asr_vram = st.asr.as_ref().map_or(0, Qwen3AsrEngine::model_vram_bytes);
         let revision_vram = total_vram.saturating_sub(asr_vram);
 
+        let asr_actually_loaded = st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded);
         let asr_ready = match self.config.second_pass_asr_model {
-            Some(_) => st.asr.as_ref().is_some_and(Qwen3AsrEngine::is_loaded),
+            Some(_) => asr_actually_loaded,
             None => true,
         };
         let revision_ready = match self.config.revision_model {
@@ -119,6 +224,8 @@ impl VulkanGpuBackend {
         };
         let is_loaded = self.has_any_model() && asr_ready && revision_ready;
 
+        self.asr_loaded
+            .store(asr_actually_loaded, Ordering::Release);
         self.loaded.store(is_loaded, Ordering::Release);
         self.vram_bytes.store(total_vram, Ordering::Release);
 

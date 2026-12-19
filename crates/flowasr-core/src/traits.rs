@@ -1,5 +1,6 @@
 use crate::domain::{
-    CapsuleState, PersonalVocabulary, RevisionOutput, Segment, StreamingUpdate, TriggerHotkey,
+    CapsuleState, PersonalVocabulary, RevisionOutput, Segment, StreamingMode, StreamingUpdate,
+    TriggerHotkey,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -140,6 +141,9 @@ pub trait DesktopHost: Send + Sync {
     /// and current Auto-Start state.
     fn show_settings_window(&self, _hotkey: &TriggerHotkey, _auto_start: bool) {}
 
+    /// Synchronizes the System Tray streaming-mode checkmark with the active `StreamingMode`.
+    fn sync_streaming_mode(&self, _mode: StreamingMode) {}
+
     /// Shows a non-intrusive System Tray notification.
     fn notify_tray(&self, title: &str, body: &str);
 }
@@ -196,6 +200,22 @@ pub trait InferenceBackend: Send + Sync {
     fn second_pass_asr(&self) -> Option<&dyn SecondPassAsr>;
     fn revision_engine(&self) -> Option<&dyn RevisionEngine>;
     fn gpu_lifecycle(&self) -> &dyn GpuLifecycle;
+
+    /// Creates a `StreamingAsr` instance for the requested `StreamingMode` (defaulting to
+    /// `self.streaming_asr().create_stream()` for backends without a dedicated chunk-streaming mode).
+    fn create_streaming_asr(
+        &self,
+        _mode: StreamingMode,
+        _vocab: &PersonalVocabulary,
+    ) -> Result<Box<dyn StreamingAsr>, InferenceError> {
+        self.streaming_asr().create_stream()
+    }
+
+    /// Optional lightweight preload hook loading only `Qwen3-ASR-0.6B` for `StreamingMode::Qwen3Chunk`
+    /// without spending VRAM or load time on Stage-3 `Qwen3-1.7B`.
+    fn preload_asr_only(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
 
     /// Optional lifecycle hook for `MemoryMode::FullUnload`: unloads Stage-1 Streaming ASR
     /// weights in addition to GPU models. Defaults to a no-op for stateless backends.
